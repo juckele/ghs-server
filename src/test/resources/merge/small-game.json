@@ -1,0 +1,317 @@
+{
+ "revision": 10,
+ "revisionOffset": 0,
+ "playSeconds": 100,
+ "server": true,
+ "serverPing": 5,
+ "version": 2,
+ "seed": 7,
+ "edition": "gh",
+ "level": 2,
+ "solo": false,
+ "playerCount": 2,
+ "conditions": [],
+ "state": "next",
+ "round": 2,
+ "roundResets": [],
+ "roundResetsHidden": [],
+ "figures": [
+  "gh-brute",
+  "gh-mindthief",
+  "gh-bandit-guard",
+  "objective-o1"
+ ],
+ "characters": [
+  {
+   "edition": "gh",
+   "name": "brute",
+   "number": 1,
+   "health": 10,
+   "maxHealth": 10,
+   "experience": 3,
+   "initiative": 20,
+   "active": true,
+   "off": false,
+   "immunities": [],
+   "progress": {
+    "gold": 10,
+    "experience": 40
+   },
+   "entityConditions": [
+    {
+     "name": "poison",
+     "value": 1,
+     "state": "normal"
+    }
+   ],
+   "summons": [],
+   "attackModifierDeck": {
+    "current": -1,
+    "cards": [
+     "plus1",
+     "minus1",
+     "zero"
+    ]
+   }
+  },
+  {
+   "edition": "gh",
+   "name": "mindthief",
+   "number": 2,
+   "health": 6,
+   "maxHealth": 6,
+   "experience": 0,
+   "initiative": 40,
+   "active": false,
+   "off": false,
+   "immunities": [],
+   "entityConditions": [],
+   "summons": [
+    {
+     "uuid": "s1",
+     "name": "rat-swarm",
+     "health": 3,
+     "maxHealth": 3,
+     "dead": false,
+     "active": false,
+     "afterTurnActive": false,
+     "entityConditions": []
+    }
+   ],
+   "attackModifierDeck": {
+    "current": -1,
+    "cards": [
+     "plus1",
+     "zero"
+    ]
+   }
+  }
+ ],
+ "monsters": [
+  {
+   "edition": "gh",
+   "name": "bandit-guard",
+   "level": 2,
+   "active": false,
+   "off": false,
+   "isAlly": false,
+   "ability": 0,
+   "abilities": [
+    3,
+    0,
+    2
+   ],
+   "revealedAbilities": [],
+   "lastDraw": 1,
+   "drawExtra": false,
+   "abilityVisible": true,
+   "tags": [],
+   "entities": [
+    {
+     "number": 1,
+     "type": "normal",
+     "health": 5,
+     "maxHealth": 5,
+     "dead": false,
+     "active": false,
+     "off": false,
+     "marker": "",
+     "markers": [],
+     "entityConditions": []
+    },
+    {
+     "number": 2,
+     "type": "elite",
+     "health": 9,
+     "maxHealth": 9,
+     "dead": false,
+     "active": false,
+     "off": false,
+     "marker": "",
+     "markers": [],
+     "entityConditions": []
+    },
+    {
+     "number": 3,
+     "type": "normal",
+     "health": 0,
+     "maxHealth": 5,
+     "dead": true,
+     "active": false,
+     "off": false,
+     "marker": "",
+     "markers": [],
+     "entityConditions": [
+      {
+       "name": "wound",
+       "value": 1,
+       "state": "normal"
+      }
+     ]
+    }
+   ]
+  }
+ ],
+ "objectiveContainers": [
+  {
+   "uuid": "o1",
+   "name": "door",
+   "health": 4,
+   "active": false,
+   "off": false,
+   "entities": [
+    {
+     "uuid": "e1",
+     "number": 1,
+     "health": 4,
+     "maxHealth": 4,
+     "dead": false,
+     "active": false,
+     "off": false,
+     "entityConditions": []
+    }
+   ]
+  }
+ ],
+ "entitiesCounter": [
+  {
+   "identifier": {
+    "name": "bandit-guard",
+    "edition": "gh",
+    "type": "monster",
+    "marker": "",
+    "tags": []
+   },
+   "total": 3,
+   "killed": 1
+  }
+ ],
+ "elementBoard": [
+  {
+   "type": "fire",
+   "state": "inert"
+  },
+  {
+   "type": "ice",
+   "state": "inert"
+  }
+ ],
+ "monsterAttackModifierDeck": {
+  "current": -1,
+  "cards": [
+   "plus1",
+   "minus1",
+   "zero"
+  ]
+ },
+ "allyAttackModifierDeck": {
+  "current": -1,
+  "cards": [
+   "plus1",
+   "minus1",
+   "zero"
+  ]
+ },
+ "lootDeck": {
+  "current": -1,
+  "cards": [
+   {
+    "type": "money",
+    "value": "1"
+   },
+   {
+    "type": "lumber",
+    "value": "1"
+   }
+  ],
+  "active": true
+ },
+ "lootDeckEnhancements": [],
+ "lootDeckFixed": [],
+ "lootDeckSections": [],
+ "challengeDeck": {
+  "current": 0,
+  "finished": 0,
+  "keep": [],
+  "cards": [],
+  "active": false
+ },
+ "scenario": {
+  "index": "1",
+  "edition": "gh",
+  "revealedRooms": []
+ },
+ "sections": [],
+ "scenarioRules": [],
+ "appliedScenarioRules": [],
+ "discardedScenarioRules": [],
+ "activeScenarioRules": [],
+ "party": {
+  "id": 0,
+  "name": "Party",
+  "edition": "gh",
+  "level": 2,
+  "reputation": 0,
+  "prosperity": 1,
+  "loot": {
+   "lumber": 1,
+   "metal": 0
+  },
+  "factionReputation": {
+   "merchants": 0,
+   "military": 0
+  },
+  "townGuardDeck": {
+   "current": -1,
+   "cards": [
+    "plus1",
+    "minus1"
+   ]
+  },
+  "lootDeckFixed": [],
+  "achievementsList": []
+ },
+ "parties": [
+  {
+   "id": 0,
+   "name": "Party",
+   "edition": "gh",
+   "level": 2,
+   "reputation": 0,
+   "prosperity": 1,
+   "loot": {
+    "lumber": 1,
+    "metal": 0
+   },
+   "factionReputation": {
+    "merchants": 0,
+    "military": 0
+   },
+   "townGuardDeck": {
+    "current": -1,
+    "cards": [
+     "plus1",
+     "minus1"
+    ]
+   },
+   "lootDeckFixed": [],
+   "achievementsList": []
+  },
+  {
+   "id": 1,
+   "name": "Other party",
+   "edition": "gh",
+   "reputation": 3
+  }
+ ],
+ "ge5PlayerCapped": false,
+ "gameClock": [],
+ "totalSeconds": 100,
+ "unlockedPersonalQuests": [],
+ "favors": [],
+ "favorPoints": [],
+ "keepFavors": false,
+ "aFieldTheServerDoesNotModel": {
+  "x": 1
+ }
+}
