@@ -21,6 +21,12 @@ public class WebSocketSessionContainer {
 
 	@Setter
 	private volatile long gameId;
+	// the client id the session named, its messages carry an ack
+	@Setter
+	private volatile String client;
+	// the seq of the message being handled, an error about it acknowledges it
+	@Setter
+	private volatile Long messageSeq;
 	private final WebSocketSession session;
 	// sessions are written from several threads (websocket handlers, REST), the decorator serializes the sends
 	private final WebSocketSession sender;

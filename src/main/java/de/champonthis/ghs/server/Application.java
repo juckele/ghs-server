@@ -13,10 +13,12 @@ import org.springframework.context.annotation.Profile;
 import org.springframework.context.annotation.PropertySource;
 import org.springframework.context.support.PropertySourcesPlaceholderConfigurer;
 import org.springframework.core.io.FileSystemResource;
+import org.springframework.scheduling.annotation.EnableScheduling;
 
 import de.champonthis.ghs.server.util.GhsPaths;
 
 @SpringBootApplication
+@EnableScheduling
 @PropertySource("classpath:default.properties")
 @PropertySource(value = "file:///${user.home}/.ghs/application.properties", ignoreResourceNotFound = true)
 public class Application {

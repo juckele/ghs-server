@@ -21,6 +21,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
+import de.champonthis.ghs.server.businesslogic.HandledSeqs;
 import de.champonthis.ghs.server.businesslogic.Manager;
 import de.champonthis.ghs.server.businesslogic.PermissionChecks;
 import de.champonthis.ghs.server.entity.GameCode;
@@ -31,6 +32,7 @@ import de.champonthis.ghs.server.model.Permissions;
 import de.champonthis.ghs.server.model.Settings;
 import de.champonthis.ghs.server.socket.exception.SendErrorException;
 import de.champonthis.ghs.server.socket.model.MessageType;
+import de.champonthis.ghs.server.socket.model.SyncFields;
 import de.champonthis.ghs.server.socket.model.WebSocketSessionContainer;
 
 @Component
@@ -40,6 +42,7 @@ public class MessageHandler extends TextWebSocketHandler {
 	private final List<WebSocketSessionContainer> webSocketSessions = new CopyOnWriteArrayList<>();
 
 	private final Manager manager;
+	private final HandledSeqs handledSeqs;
 	private final Gson gson;
 
 	private final String buildVersion;
@@ -53,8 +56,10 @@ public class MessageHandler extends TextWebSocketHandler {
 			@Value("${ghs-server.debug:false}") boolean debug,
 			@Value("${ghs-server.ping:}") Integer ping,
 			Manager manager,
+			HandledSeqs handledSeqs,
 			Gson gson) {
 		this.manager = manager;
+		this.handledSeqs = handledSeqs;
 		this.gson = gson;
 		this.buildVersion = buildVersion;
 		this.isPublic = isPublic;
@@ -98,8 +103,17 @@ public class MessageHandler extends TextWebSocketHandler {
 	public void handleMessage(WebSocketSession session, WebSocketMessage<?> message) throws Exception {
 		super.handleMessage(session, message);
 		if (message instanceof TextMessage textMessage) {
+			WebSocketSessionContainer container = findContainer(session);
 			try {
 				JsonObject messageObject = JsonParser.parseString(textMessage.getPayload()).getAsJsonObject();
+
+				SyncFields fields = syncFields(session, messageObject);
+				if (container != null) {
+					if (fields.client() != null) {
+						container.setClient(fields.client());
+					}
+					container.setMessageSeq(fields.seq());
+				}
 
 				if (messageObject.get("code") == null || messageObject.get("code").isJsonNull()) {
 					sendError(session, "'code' missing");
@@ -138,7 +152,7 @@ public class MessageHandler extends TextWebSocketHandler {
 				}
 
 				synchronized (manager.gameLock(gameId)) {
-					handleGameMessage(session, messageObject, type, gameCode, gameId, permissions);
+					handleGameMessage(session, messageObject, fields, type, gameCode, gameId, permissions);
 				}
 			} catch (Exception e) {
 				if (!(e instanceof SendErrorException)) {
@@ -147,7 +161,20 @@ public class MessageHandler extends TextWebSocketHandler {
 						e.printStackTrace();
 					}
 				}
+			} finally {
+				if (container != null) {
+					container.setMessageSeq(null);
+				}
 			}
+		}
+	}
+
+	private SyncFields syncFields(WebSocketSession session, JsonObject messageObject) throws Exception {
+		try {
+			return SyncFields.parse(messageObject);
+		} catch (IllegalArgumentException e) {
+			sendError(session, e.getMessage());
+			return null;
 		}
 	}
 
@@ -164,8 +191,8 @@ public class MessageHandler extends TextWebSocketHandler {
 		}
 	}
 
-	private void handleGameMessage(WebSocketSession session, JsonObject messageObject, MessageType type,
-			String gameCode, long gameId, Permissions permissions) throws Exception {
+	private void handleGameMessage(WebSocketSession session, JsonObject messageObject, SyncFields fields,
+			MessageType type, String gameCode, long gameId, Permissions permissions) throws Exception {
 		GameModel game = manager.getGame(gameId);
 
 		if (game == null) {
@@ -188,11 +215,21 @@ public class MessageHandler extends TextWebSocketHandler {
 				pingMessage.addProperty("type", "ping");
 				pingMessage.addProperty("message", "pong");
 				pingMessage.addProperty("serverVersion", buildVersion);
-				send(session, new TextMessage(gson.toJson(pingMessage)));
+				send(session, pingMessage);
 				break;
 			case GAME:
 			case GAME_UNDO:
 			case GAME_REDO:
+				if (fields.seq() != null) {
+					if (handledSeqs.isHandled(gameId, fields.client(), fields.seq())) {
+						// a resend after a reconnect of an update already handled, only acknowledged
+						sendGame(session, game);
+						break;
+					}
+					// handled from here on, whether it is stored, dropped or rejected
+					handledSeqs.handled(gameId, fields.client(), fields.seq());
+				}
+
 				if (messageObject.get("payload") == null || messageObject.get("payload").isJsonNull()) {
 					sendError(session, "'payload' missing");
 				}
@@ -297,17 +334,13 @@ public class MessageHandler extends TextWebSocketHandler {
 				manager.saveGameCode(permissionGameCode, gson.toJson(permissionPermissions), gameId);
 				break;
 			case REQUEST_GAME:
-				JsonObject gameResponse = new JsonObject();
-				gameResponse.addProperty("type", "game");
-				gameResponse.add("payload", gson.toJsonTree(game));
-				gameResponse.addProperty("serverVersion", buildVersion);
-				send(session, new TextMessage(gson.toJson(gameResponse)));
+				sendGame(session, game);
 
 				JsonObject permissionsResponse = new JsonObject();
 				permissionsResponse.addProperty("type", "permissions");
 				permissionsResponse.add("payload", gson.toJsonTree(permissions));
 				permissionsResponse.addProperty("serverVersion", buildVersion);
-				send(session, new TextMessage(gson.toJson(permissionsResponse)));
+				send(session, permissionsResponse);
 
 				// ask the server session for its current state (play time)
 				if (!game.isServer()) {
@@ -330,7 +363,7 @@ public class MessageHandler extends TextWebSocketHandler {
 					settingsRequestResponse.add("payload", gson.toJsonTree(settings));
 				}
 				settingsRequestResponse.addProperty("serverVersion", buildVersion);
-				send(session, new TextMessage(gson.toJson(settingsRequestResponse)));
+				send(session, settingsRequestResponse);
 				break;
 			case SETTINGS:
 				// not "Permission(s) missing", clients undo their last game change on that error
@@ -365,9 +398,18 @@ public class MessageHandler extends TextWebSocketHandler {
 		}
 	}
 
+	// the game as it is, to the session only
+	private void sendGame(WebSocketSession session, GameModel game) throws IOException {
+		JsonObject gameResponse = new JsonObject();
+		gameResponse.addProperty("type", "game");
+		gameResponse.add("payload", gson.toJsonTree(game));
+		gameResponse.addProperty("serverVersion", buildVersion);
+		send(session, gameResponse);
+	}
+
 	/**
 	 * Sends the game to all sessions of the game except {@code exclude}, each with
-	 * its own server flag.
+	 * its own server flag and ack.
 	 */
 	public void broadcastGame(long gameId, WebSocketSession exclude, String type, GameModel game,
 			JsonObject additional) {
@@ -393,7 +435,7 @@ public class MessageHandler extends TextWebSocketHandler {
 	}
 
 	/**
-	 * Sends the message to all sessions of the game except {@code exclude}.
+	 * Sends the message to all sessions of the game except {@code exclude}, each with its own ack.
 	 */
 	public void broadcast(long gameId, WebSocketSession exclude, JsonObject message) {
 		message.addProperty("serverVersion", buildVersion);
@@ -406,6 +448,7 @@ public class MessageHandler extends TextWebSocketHandler {
 
 	private void send(WebSocketSessionContainer container, JsonObject message) {
 		try {
+			addAck(container, message, null);
 			container.send(new TextMessage(gson.toJson(message)));
 		} catch (IOException | IllegalStateException e) {
 			// closed session, the others must still receive the message
@@ -415,13 +458,37 @@ public class MessageHandler extends TextWebSocketHandler {
 		}
 	}
 
-	private void send(WebSocketSession session, TextMessage message) throws IOException {
+	private void send(WebSocketSession session, JsonObject message) throws IOException {
+		send(session, message, null);
+	}
+
+	private void send(WebSocketSession session, JsonObject message, Long messageSeq) throws IOException {
 		WebSocketSessionContainer container = findContainer(session);
+		addAck(container, message, messageSeq);
+		TextMessage textMessage = new TextMessage(gson.toJson(message));
 		if (container != null) {
-			container.send(message);
+			container.send(textMessage);
 		} else {
-			session.sendMessage(message);
+			session.sendMessage(textMessage);
 		}
+	}
+
+	/**
+	 * Every message to a session that named its client carries an {@code ack}: the highest seq from that client
+	 * the server has handled, 0 if none. Messages from other clients stay as they are. {@code messageSeq} is the
+	 * seq of a message rejected before it was recorded as handled.
+	 */
+	private void addAck(WebSocketSessionContainer container, JsonObject message, Long messageSeq) {
+		String client = container != null ? container.getClient() : null;
+		if (client == null) {
+			message.remove("ack");
+			return;
+		}
+		long ack = handledSeqs.lastHandled(container.getGameId(), client);
+		if (messageSeq != null) {
+			ack = Math.max(ack, messageSeq);
+		}
+		message.addProperty("ack", ack);
 	}
 
 	private WebSocketSessionContainer findContainer(WebSocketSession session) {
@@ -469,7 +536,9 @@ public class MessageHandler extends TextWebSocketHandler {
 		error.addProperty("type", "error");
 		error.addProperty("message", message);
 		error.addProperty("serverVersion", buildVersion);
-		send(session, new TextMessage(gson.toJson(error)));
+		// an error answers the message being handled, so it acknowledges its seq
+		WebSocketSessionContainer container = findContainer(session);
+		send(session, error, container != null ? container.getMessageSeq() : null);
 		if (stop) {
 			throw new SendErrorException("Error: " + message);
 		}
