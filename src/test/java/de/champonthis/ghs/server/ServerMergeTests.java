@@ -13,7 +13,9 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.test.context.TestPropertySource;
+import org.springframework.web.socket.TextMessage;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
@@ -170,6 +172,62 @@ class ServerMergeTests extends ServerTests {
 		clientA.session.close();
 		clientB.session.close();
 		clientC.session.close();
+	}
+
+	/**
+	 * With the switch on, the same undo reverts the revision it names: its change is reverted on the current
+	 * game, the payload isn't merged, and every client, the sender included, gets the result as a plain game.
+	 */
+	@Override
+	@Test
+	void withTheMergeSwitchOffAnUndoByRevisionIsAnUndoAsBefore() throws Exception {
+		TestHandler clientA = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		clientA.waitForType("game", defaultTimeout);
+		TestHandler clientB = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		JsonObject base = clientB.waitForType("game", defaultTimeout).getAsJsonObject("payload").deepCopy();
+		long revision = base.get("revision").getAsLong();
+
+		JsonObject update1 = base.deepCopy();
+		update1.addProperty("revision", revision + 1);
+		update1.addProperty("level", 3);
+		sendGameUpdate(clientB.session, gameCode, update1);
+		clientA.waitForType("game", defaultTimeout);
+
+		JsonObject undoPayload = base.deepCopy();
+		undoPayload.addProperty("revision", revision + 2);
+		undoPayload.addProperty("round", 7);
+		JsonObject undoMsg = new JsonObject();
+		undoMsg.addProperty("type", "game-undo");
+		undoMsg.addProperty("code", gameCode);
+		undoMsg.addProperty("client", "b");
+		undoMsg.addProperty("seq", 1);
+		undoMsg.addProperty("builtOn", "rev " + (revision + 1));
+		undoMsg.addProperty("revert", revision + 1);
+		undoMsg.add("payload", undoPayload);
+		clientB.session.sendMessage(new TextMessage(undoMsg.toString()));
+
+		JsonArray label = new JsonArray();
+		label.add("undo");
+		label.add(String.valueOf(revision + 1));
+		JsonObject toA = clientA.waitForType("game", defaultTimeout);
+		assertThat(toA).isNotNull();
+		assertThat(toA.get("undoinfo")).isEqualTo(label);
+		assertThat(toA.getAsJsonObject("reverted").get(String.valueOf(revision + 1)).getAsLong())
+				.isEqualTo(revision + 2);
+		assertThat(toA.getAsJsonObject("payload").get("level").getAsInt()).isEqualTo(base.get("level").getAsInt());
+		assertThat(toA.getAsJsonObject("payload").get("round").getAsInt()).as("the payload isn't merged")
+				.isEqualTo(base.get("round").getAsInt());
+		JsonObject own = clientB.waitForType("game", defaultTimeout);
+		assertThat(own.get("ack").getAsLong()).isEqualTo(1);
+		assertThat(own.getAsJsonObject("payload").get("revision").getAsLong()).isEqualTo(revision + 2);
+
+		JsonObject stored = storedGame();
+		assertThat(stored.get("revision").getAsLong()).isEqualTo(revision + 2);
+		assertThat(stored.get("level").getAsInt()).isEqualTo(base.get("level").getAsInt());
+		assertThat(stored.get("round").getAsInt()).isEqualTo(base.get("round").getAsInt());
+
+		clientA.session.close();
+		clientB.session.close();
 	}
 
 }

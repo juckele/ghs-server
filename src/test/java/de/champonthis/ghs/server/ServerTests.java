@@ -699,6 +699,57 @@ class ServerTests {
 	}
 
 	/**
+	 * With the merge switch off, an undo that names the revision it reverts ({@code revert}) is an undo as
+	 * before: its payload is stored and goes to the others as game-undo, and the field is ignored.
+	 */
+	@Test
+	void withTheMergeSwitchOffAnUndoByRevisionIsAnUndoAsBefore() throws Exception {
+		TestHandler clientA = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		clientA.waitForType("game", defaultTimeout);
+		TestHandler clientB = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		JsonObject base = clientB.waitForType("game", defaultTimeout).getAsJsonObject("payload").deepCopy();
+		long revision = base.get("revision").getAsLong();
+
+		JsonObject update1 = base.deepCopy();
+		update1.addProperty("revision", revision + 1);
+		update1.addProperty("level", 3);
+		sendGameUpdate(clientB.session, gameCode, update1);
+		clientA.waitForType("game", defaultTimeout);
+
+		JsonObject undoPayload = base.deepCopy();
+		undoPayload.addProperty("revision", revision + 2);
+		undoPayload.addProperty("round", 7);
+		JsonObject undoMsg = new JsonObject();
+		undoMsg.addProperty("type", "game-undo");
+		undoMsg.addProperty("code", gameCode);
+		undoMsg.addProperty("client", "b");
+		undoMsg.addProperty("seq", 1);
+		undoMsg.addProperty("builtOn", "rev " + (revision + 1));
+		undoMsg.addProperty("revert", revision + 1);
+		undoMsg.add("payload", undoPayload);
+		clientB.session.sendMessage(new TextMessage(undoMsg.toString()));
+
+		JsonObject broadcast = clientA.waitForType("game-undo", defaultTimeout);
+		assertThat(broadcast).isNotNull();
+		assertThat(broadcast.has("reverted")).isFalse();
+		assertThat(broadcast.getAsJsonObject("payload").get("revision").getAsLong()).isEqualTo(revision + 2);
+		assertThat(broadcast.getAsJsonObject("payload").get("round").getAsInt()).as("the payload, as sent")
+				.isEqualTo(7);
+		assertThat(clientB.waitForType("game", 1)).as("the sender gets nothing back, as before").isNull();
+
+		HttpHeaders headers = new HttpHeaders();
+		headers.set(HttpHeaders.AUTHORIZATION, gameCode);
+		JsonObject stored = JsonParser.parseString(restGet(restClient, "/game", headers).getBody())
+				.getAsJsonObject();
+		assertThat(stored.get("revision").getAsLong()).isEqualTo(revision + 2);
+		assertThat(stored.get("round").getAsInt()).isEqualTo(7);
+		assertThat(stored.get("level").getAsInt()).isEqualTo(base.get("level").getAsInt());
+
+		clientA.session.close();
+		clientB.session.close();
+	}
+
+	/**
 	 * The "game-update" message type overwrites playSeconds but ignores all other
 	 * payload fields and never advances the revision. This is a distinct server
 	 * code path from the same-revision ping handled by the "game" type.

@@ -35,6 +35,7 @@ import de.champonthis.ghs.server.model.Permissions;
 import de.champonthis.ghs.server.model.Settings;
 import de.champonthis.ghs.server.socket.exception.SendErrorException;
 import de.champonthis.ghs.server.socket.model.MessageType;
+import de.champonthis.ghs.server.socket.model.RevertRequest;
 import de.champonthis.ghs.server.socket.model.SyncFields;
 import de.champonthis.ghs.server.socket.model.WebSocketSessionContainer;
 
@@ -457,7 +458,8 @@ public class MessageHandler extends TextWebSocketHandler {
 	 * current game state and stored as the next revision, which goes to every other session as before, and back
 	 * to the sender if it numbers its updates, or if others' changes were merged in. A rejected update gets a
 	 * {@code rejected} message and the current game state, or for a client that doesn't number its updates
-	 * {@code invalid revision} and the current game state.
+	 * {@code invalid revision} and the current game state. An undo or redo that names the revisions it reverts
+	 * ({@code revert}) is handled by {@link #handleRevert}.
 	 */
 	private void handleMergedUpdate(WebSocketSession session, JsonObject messageObject, SyncFields fields,
 			MessageType type, long gameId, Permissions permissions) throws Exception {
@@ -476,11 +478,9 @@ public class MessageHandler extends TextWebSocketHandler {
 			gameSync.rejected(gameId, client, seq);
 			if (!known && seq > 1) {
 				// the server lost its record of the client, it can't tell whether this resend already landed
-				if (debug) {
-					System.err.println("rejected " + type(type) + " seq " + seq + " of " + client + " in game "
-							+ gameId + ": not-confirmed");
-				}
-				reject(session, gameId, seq, GameSync.Rejection.of(GameSync.Reason.NOT_CONFIRMED));
+				GameSync.Rejection rejection = GameSync.Rejection.of(GameSync.Reason.NOT_CONFIRMED);
+				logRejection(type, client, seq, gameId, rejection);
+				reject(session, gameId, seq, rejection);
 				return;
 			}
 		}
@@ -500,6 +500,16 @@ public class MessageHandler extends TextWebSocketHandler {
 			sendError(session, "invalid revision");
 		}
 
+		RevertRequest revert = type != MessageType.GAME ? revertRequest(session, messageObject) : null;
+		if (revert != null) {
+			if (seq == null) {
+				sendError(session, "'seq' missing");
+			}
+			handleRevert(session, fields, type, gameId, permissions, revert, payload.getAsJsonObject(),
+					gameUpdate.getRevision());
+			return;
+		}
+
 		JsonObject update = payload.getAsJsonObject();
 		JsonObject current = gameSync.current(gameId);
 		JsonElement undoinfo = messageObject.get("undoinfo");
@@ -513,11 +523,7 @@ public class MessageHandler extends TextWebSocketHandler {
 			merged = gameSync.merge(gameId, permissions, base, update, current, undoinfo);
 		} catch (GameSync.RejectedException e) {
 			GameSync.Rejection rejection = e.getRejection();
-			if (debug) {
-				System.err.println("rejected " + type(type) + (seq != null ? " seq " + seq + " of " + client : "")
-						+ " in game " + gameId + ": " + rejection.reason().wireName() + " " + rejection.groups()
-						+ (rejection.message() != null ? " " + rejection.message() : ""));
-			}
+			logRejection(type, client, seq, gameId, rejection);
 			if (seq != null) {
 				reject(session, gameId, seq, rejection);
 			} else if (rejection.reason() == GameSync.Reason.PERMISSION) {
@@ -565,6 +571,75 @@ public class MessageHandler extends TextWebSocketHandler {
 				label.add("undoinfo", mergedIn);
 			}
 			sendGameMessage(session, gameId, "game", merged.game(), label);
+		}
+	}
+
+	/**
+	 * An undo or redo by revision, with the merge switch on, from a client that numbers its updates. It names the
+	 * revisions it reverts, newest first, and may carry the client's game states from before and after each, for
+	 * revisions the server pruned or lost. The reverts land together as the next revision, or are rejected
+	 * together. That revision goes to every other session as a plain {@code game}, so that clients without merge
+	 * support don't move their undo stacks, and back to the sender. It is labelled ({@code undoinfo})
+	 * {@code ["undo", "42"]} or {@code ["redo", "43"]}, and {@code reverted} maps each revision named to the
+	 * revision that reverts it. If every revision named was already reverted, nothing is stored and only the
+	 * sender gets the current game, with {@code reverted} naming the earlier reverts. The payload is the client's
+	 * own game state after its undo; it isn't merged, it is the base of the client's later updates built on this
+	 * one.
+	 */
+	private void handleRevert(WebSocketSession session, SyncFields fields, MessageType type, long gameId,
+			Permissions permissions, RevertRequest revert, JsonObject update, long updateRevision) throws Exception {
+		String client = fields.client();
+		long seq = fields.seq();
+		JsonObject current = gameSync.current(gameId);
+		GameSync.Reverted reverted;
+		try {
+			gameSync.checkBuiltOn(gameId, client, fields.builtOn());
+			reverted = gameSync.revert(gameId, permissions, type == MessageType.GAME_REDO, revert.revisions(),
+					revert.snapshots(), current);
+		} catch (GameSync.RejectedException e) {
+			logRejection(type, client, seq, gameId, e.getRejection());
+			reject(session, gameId, seq, e.getRejection());
+			return;
+		}
+
+		JsonObject game = reverted.merged() != null ? reverted.merged().game() : current;
+		gameSync.accepted(gameId, client, seq, update, revision(game));
+		WebSocketSessionContainer container = findContainer(session);
+		if (container != null) {
+			GameSync.Base own = new GameSync.Base(update, revision(game));
+			container.setGuessedBase(own);
+			container.setOwnUpdate(own);
+			container.setOwnUpdateRevision(updateRevision);
+		}
+
+		JsonObject additional = new JsonObject();
+		if (reverted.label() != null) {
+			additional.add("undoinfo", reverted.label());
+		}
+		JsonObject revertedBy = new JsonObject();
+		reverted.revertedBy().forEach((revision, by) -> revertedBy.addProperty(String.valueOf(revision), by));
+		additional.add("reverted", revertedBy);
+		if (reverted.merged() != null) {
+			broadcastGame(gameId, session, type(MessageType.GAME), game, additional.deepCopy());
+		}
+		sendGameMessage(session, gameId, type(MessageType.GAME), game, additional);
+	}
+
+	private RevertRequest revertRequest(WebSocketSession session, JsonObject messageObject) throws Exception {
+		try {
+			return RevertRequest.parse(messageObject);
+		} catch (IllegalArgumentException e) {
+			sendError(session, e.getMessage());
+			return null;
+		}
+	}
+
+	private void logRejection(MessageType type, String client, Long seq, long gameId,
+			GameSync.Rejection rejection) {
+		if (debug) {
+			System.err.println("rejected " + type(type) + (seq != null ? " seq " + seq + " of " + client : "")
+					+ " in game " + gameId + ": " + rejection.reason().wireName() + " " + rejection.groups()
+					+ (rejection.message() != null ? " " + rejection.message() : ""));
 		}
 	}
 
