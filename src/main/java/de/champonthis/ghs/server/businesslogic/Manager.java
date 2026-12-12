@@ -27,6 +27,7 @@ public class Manager implements SmartInitializingSingleton {
 	private final GameRepository gameRepository;
 	private final GameCodeRepository gameCodeRepository;
 	private final SettingRepository settingRepository;
+	private final RevisionHistory revisionHistory;
 	private final boolean gameCodesDump;
 	private final ConcurrentHashMap<Long, Object> gameLocks = new ConcurrentHashMap<>();
 
@@ -38,11 +39,13 @@ public class Manager implements SmartInitializingSingleton {
 			Gson gson,
 			GameRepository gameRepository,
 			GameCodeRepository gameCodeRepository,
-			SettingRepository settingRepository) {
+			SettingRepository settingRepository,
+			RevisionHistory revisionHistory) {
 		this.gson = gson;
 		this.gameRepository = gameRepository;
 		this.gameCodeRepository = gameCodeRepository;
 		this.settingRepository = settingRepository;
+		this.revisionHistory = revisionHistory;
 		this.gameCodesDump = gameCodesDump;
 	}
 
@@ -160,6 +163,7 @@ public class Manager implements SmartInitializingSingleton {
 		Game game = new Game();
 		game.setGame(gson.toJson(gameModel));
 		game = gameRepository.save(game);
+		storeRevision(game.getId(), gameModel.getRevision(), game.getGame());
 		return game.getId();
 	}
 
@@ -169,6 +173,14 @@ public class Manager implements SmartInitializingSingleton {
 		if (game != null) {
 			game.setGame(gson.toJson(gameModel));
 			gameRepository.save(game);
+			storeRevision(id, gameModel.getRevision(), game.getGame());
+		}
+	}
+
+	// every stored game goes into the revision history, for the merge to look up bases
+	private void storeRevision(long gameId, Long revision, String game) {
+		if (revision != null) {
+			revisionHistory.store(gameId, revision, game);
 		}
 	}
 
