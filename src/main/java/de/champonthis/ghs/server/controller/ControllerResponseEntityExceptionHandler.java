@@ -3,6 +3,7 @@ package de.champonthis.ghs.server.controller;
 import java.time.Instant;
 
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.util.StringUtils;
@@ -26,15 +27,21 @@ public class ControllerResponseEntityExceptionHandler extends ResponseEntityExce
 		HttpHeaders headers = new HttpHeaders();
 		headers.setContentType(MediaType.APPLICATION_JSON);
 
-		JsonObject errorResponse = new JsonObject();
-		errorResponse.addProperty("timestamp", Instant.now().toString());
-		errorResponse.addProperty("status", exception.getStatusCode().value());
-		if (StringUtils.hasText(exception.getReason())) {
-			errorResponse.addProperty("reason", exception.getReason());
-		}
+		JsonObject errorResponse = errorResponse(exception.getStatusCode(), exception.getReason());
 
 		return handleExceptionInternal(exception, gson.toJson(errorResponse), headers, exception.getStatusCode(),
 				request);
+	}
+
+	/** body of all REST errors */
+	public static JsonObject errorResponse(HttpStatusCode status, String reason) {
+		JsonObject errorResponse = new JsonObject();
+		errorResponse.addProperty("timestamp", Instant.now().toString());
+		errorResponse.addProperty("status", status.value());
+		if (StringUtils.hasText(reason)) {
+			errorResponse.addProperty("reason", reason);
+		}
+		return errorResponse;
 	}
 
 }

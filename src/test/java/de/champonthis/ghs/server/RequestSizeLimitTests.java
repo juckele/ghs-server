@@ -8,6 +8,7 @@ import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.web.client.RestClient;
 
@@ -26,8 +27,11 @@ class RequestSizeLimitTests {
 		HttpHeaders headers = new HttpHeaders();
 		headers.set(HttpHeaders.AUTHORIZATION, "size-limit");
 		headers.setContentType(MediaType.APPLICATION_JSON);
-		assertThat(TestUtils.restPost(restClient, "/game", "x".repeat(2048), headers).getStatusCode())
-				.isEqualTo(HttpStatus.CONTENT_TOO_LARGE);
+		ResponseEntity<String> response = TestUtils.restPost(restClient, "/game", "x".repeat(2048), headers);
+		assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CONTENT_TOO_LARGE);
+		// errors of filters carry the API versions too
+		assertThat(response.getHeaders().getFirst("X-GHS-API")).isEqualTo("1.4.0");
+		assertThat(response.getHeaders().getFirst("X-GHS-Min-API")).isEqualTo("0.0.0");
 	}
 
 }

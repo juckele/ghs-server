@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 import java.io.IOException;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
@@ -12,6 +13,7 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.client.RestClient;
+import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 import org.springframework.web.socket.client.standard.StandardWebSocketClient;
@@ -111,7 +113,8 @@ public class TestUtils {
 	public static class TestHandler extends TextWebSocketHandler {
 
 		WebSocketSession session;
-		private final BlockingQueue<JsonObject> received = new LinkedBlockingQueue<>();
+		final BlockingQueue<JsonObject> received = new LinkedBlockingQueue<>();
+		final CompletableFuture<CloseStatus> closed = new CompletableFuture<>();
 
 		@Override
 		protected void handleTextMessage(WebSocketSession session, TextMessage message) {
@@ -119,6 +122,11 @@ public class TestUtils {
 				received.add(JsonParser.parseString(message.getPayload()).getAsJsonObject());
 			} catch (Exception ignored) {
 			}
+		}
+
+		@Override
+		public void afterConnectionClosed(WebSocketSession session, CloseStatus status) {
+			closed.complete(status);
 		}
 
 		/**

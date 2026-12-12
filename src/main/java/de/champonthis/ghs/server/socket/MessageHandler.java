@@ -23,6 +23,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
 import de.champonthis.ghs.server.businesslogic.AccessGuard;
+import de.champonthis.ghs.server.businesslogic.ApiVersion;
 import de.champonthis.ghs.server.businesslogic.Manager;
 import de.champonthis.ghs.server.businesslogic.PermissionChecks;
 import de.champonthis.ghs.server.entity.GameCode;
@@ -38,11 +39,15 @@ import de.champonthis.ghs.server.socket.model.WebSocketSessionContainer;
 @Component
 public class MessageHandler extends TextWebSocketHandler {
 
+	/** close status of a session refused for its API version */
+	public static final CloseStatus UPGRADE_REQUIRED = new CloseStatus(4426, "upgrade required");
+
 	// ordered by connection, the first session of a game is its server session
 	private final List<WebSocketSessionContainer> webSocketSessions = new CopyOnWriteArrayList<>();
 
 	private final Manager manager;
 	private final AccessGuard accessGuard;
+	private final ApiVersion apiVersion;
 	private final Gson gson;
 
 	private final String buildVersion;
@@ -57,9 +62,11 @@ public class MessageHandler extends TextWebSocketHandler {
 			@Value("${ghs-server.ping:}") Integer ping,
 			Manager manager,
 			AccessGuard accessGuard,
+			ApiVersion apiVersion,
 			Gson gson) {
 		this.manager = manager;
 		this.accessGuard = accessGuard;
+		this.apiVersion = apiVersion;
 		this.gson = gson;
 		this.buildVersion = buildVersion;
 		this.isPublic = isPublic;
@@ -95,7 +102,7 @@ public class MessageHandler extends TextWebSocketHandler {
 						JsonObject response = new JsonObject();
 						response.addProperty("type", "game-update");
 						response.add("payload", gson.toJsonTree(game));
-						response.addProperty("serverVersion", buildVersion);
+						versions(response);
 						send(next, gson.toJson(response));
 					}
 				}
@@ -117,6 +124,11 @@ public class MessageHandler extends TextWebSocketHandler {
 			}
 			try {
 				JsonObject messageObject = JsonParser.parseString(textMessage.getPayload()).getAsJsonObject();
+
+				if (!apiVersion.supported(ApiVersion.clientVersion(messageObject.get("api")))) {
+					upgradeRequired(session, container);
+					return;
+				}
 
 				if (messageObject.get("code") == null || messageObject.get("code").isJsonNull()) {
 					sendError(session, "'code' missing");
@@ -226,7 +238,7 @@ public class MessageHandler extends TextWebSocketHandler {
 				JsonObject pingMessage = new JsonObject();
 				pingMessage.addProperty("type", "ping");
 				pingMessage.addProperty("message", "pong");
-				pingMessage.addProperty("serverVersion", buildVersion);
+				versions(pingMessage);
 				send(session, new TextMessage(gson.toJson(pingMessage)));
 				break;
 			case GAME:
@@ -339,13 +351,13 @@ public class MessageHandler extends TextWebSocketHandler {
 				JsonObject gameResponse = new JsonObject();
 				gameResponse.addProperty("type", "game");
 				gameResponse.add("payload", gson.toJsonTree(game));
-				gameResponse.addProperty("serverVersion", buildVersion);
+				versions(gameResponse);
 				send(session, new TextMessage(gson.toJson(gameResponse)));
 
 				JsonObject permissionsResponse = new JsonObject();
 				permissionsResponse.addProperty("type", "permissions");
 				permissionsResponse.add("payload", gson.toJsonTree(permissions));
-				permissionsResponse.addProperty("serverVersion", buildVersion);
+				versions(permissionsResponse);
 				send(session, new TextMessage(gson.toJson(permissionsResponse)));
 
 				// ask the server session for its current state (play time)
@@ -354,7 +366,7 @@ public class MessageHandler extends TextWebSocketHandler {
 					if (serverContainer != null) {
 						JsonObject updateResponse = new JsonObject();
 						updateResponse.addProperty("type", "requestUpdate");
-						updateResponse.addProperty("serverVersion", buildVersion);
+						versions(updateResponse);
 						send(serverContainer, updateResponse);
 					}
 				}
@@ -368,7 +380,7 @@ public class MessageHandler extends TextWebSocketHandler {
 				if (settings != null) {
 					settingsRequestResponse.add("payload", gson.toJsonTree(settings));
 				}
-				settingsRequestResponse.addProperty("serverVersion", buildVersion);
+				versions(settingsRequestResponse);
 				send(session, new TextMessage(gson.toJson(settingsRequestResponse)));
 				break;
 			case SETTINGS:
@@ -421,7 +433,7 @@ public class MessageHandler extends TextWebSocketHandler {
 		if (additional != null) {
 			additional.entrySet().forEach(entry -> response.add(entry.getKey(), entry.getValue()));
 		}
-		response.addProperty("serverVersion", buildVersion);
+		versions(response);
 		// serialized at most twice, with and without server flag
 		payload.addProperty("server", false);
 		String message = gson.toJson(response);
@@ -446,7 +458,7 @@ public class MessageHandler extends TextWebSocketHandler {
 	 * Sends the message to all sessions of the game except {@code exclude}.
 	 */
 	public void broadcast(long gameId, WebSocketSession exclude, JsonObject message) {
-		message.addProperty("serverVersion", buildVersion);
+		versions(message);
 		for (WebSocketSessionContainer container : webSocketSessions) {
 			if (container.getGameId() == gameId && !container.isSession(exclude)) {
 				send(container, message);
@@ -520,6 +532,34 @@ public class MessageHandler extends TextWebSocketHandler {
 	}
 
 	/**
+	 * Refuses a client below the minimum API version: sends one error and closes
+	 * the session, its further messages are ignored.
+	 */
+	private void upgradeRequired(WebSocketSession session, WebSocketSessionContainer container) {
+		if (container != null) {
+			container.setRejected(true);
+		}
+		JsonObject error = new JsonObject();
+		error.addProperty("type", "error");
+		apiVersion.upgradeRequired().entrySet().forEach(entry -> error.add(entry.getKey(), entry.getValue()));
+		error.addProperty("serverVersion", buildVersion);
+		try {
+			send(session, new TextMessage(gson.toJson(error)));
+		} catch (Exception e) {
+			if (debug) {
+				e.printStackTrace();
+			}
+		}
+		try {
+			session.close(UPGRADE_REQUIRED);
+		} catch (Exception e) {
+			if (debug) {
+				e.printStackTrace();
+			}
+		}
+	}
+
+	/**
 	 * Rejects the session delayed and ignores its further messages, the delay
 	 * slows down guessing game codes without blocking a thread.
 	 */
@@ -541,6 +581,11 @@ public class MessageHandler extends TextWebSocketHandler {
 		throw new SendErrorException("Error: " + message);
 	}
 
+	private void versions(JsonObject message) {
+		message.addProperty("serverVersion", buildVersion);
+		message.addProperty("apiVersion", ApiVersion.API_VERSION);
+	}
+
 	protected void sendError(WebSocketSession session, String message) throws Exception {
 		sendError(session, message, true);
 	}
@@ -549,7 +594,7 @@ public class MessageHandler extends TextWebSocketHandler {
 		JsonObject error = new JsonObject();
 		error.addProperty("type", "error");
 		error.addProperty("message", message);
-		error.addProperty("serverVersion", buildVersion);
+		versions(error);
 		send(session, new TextMessage(gson.toJson(error)));
 		if (stop) {
 			throw new SendErrorException("Error: " + message);

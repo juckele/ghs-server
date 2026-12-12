@@ -27,6 +27,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
 import de.champonthis.ghs.server.businesslogic.AccessGuard;
+import de.champonthis.ghs.server.businesslogic.ApiVersion;
 import de.champonthis.ghs.server.businesslogic.Manager;
 import de.champonthis.ghs.server.businesslogic.PermissionChecks;
 import de.champonthis.ghs.server.model.GameCharacterModel;
@@ -39,7 +40,7 @@ import jakarta.servlet.http.HttpServletRequest;
 
 @RestController
 @RequestMapping("game")
-@CrossOrigin(origins = "*")
+@CrossOrigin(origins = "*", exposedHeaders = { ApiVersion.HEADER, ApiVersion.MIN_HEADER })
 public class GameController {
 
 	private final Manager manager;
