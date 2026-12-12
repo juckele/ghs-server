@@ -4,16 +4,101 @@ import java.util.List;
 import java.util.Objects;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
 
 import de.champonthis.ghs.server.model.GameCharacterModel;
 import de.champonthis.ghs.server.model.GameModel;
 import de.champonthis.ghs.server.model.GameMonsterModel;
 import de.champonthis.ghs.server.model.Identifier;
+import de.champonthis.ghs.server.model.Party;
 import de.champonthis.ghs.server.model.Permissions;
 
 public final class PermissionChecks {
 
 	private PermissionChecks() {
+	}
+
+	// display state of a character that restricted codes don't sync for characters they may not change
+	private static final List<String> CHARACTER_DISPLAY_STATE = List.of("attackModifierDeckVisible",
+			"lootCardsVisible", "itemsVisible");
+
+	/**
+	 * Checks a client's change, from the game state it was built on to its update, for a restricted game code,
+	 * returns the error message or null. Both are JSON trees as the merge takes them. As
+	 * {@link #check(Permissions, GameModel, GameModel, Gson)} does for the update's models, the update's display
+	 * state of characters the code may not change is set back to the base's, so the change leaves it alone.
+	 */
+	public static String checkChange(Permissions permissions, JsonObject base, JsonObject update, Gson gson) {
+		GameModel baseModel = gson.fromJson(base, GameModel.class);
+		GameModel updateModel = gson.fromJson(update, GameModel.class);
+		// as for the stored game, a game without a party has an empty one
+		if (baseModel.getParty() == null) {
+			baseModel.setParty(new Party());
+		}
+		if (updateModel.getParty() == null) {
+			updateModel.setParty(new Party());
+		}
+		String error = check(permissions, baseModel, updateModel, gson);
+		if (error == null && !permissions.isCharacters()) {
+			keepDisplayState(permissions, base, update);
+		}
+		return error;
+	}
+
+	private static void keepDisplayState(Permissions permissions, JsonObject base, JsonObject update) {
+		JsonArray baseCharacters = array(base.get("characters"));
+		JsonArray updateCharacters = array(update.get("characters"));
+		if (baseCharacters == null || updateCharacters == null) {
+			return;
+		}
+		for (JsonElement updateElement : updateCharacters) {
+			if (!updateElement.isJsonObject()) {
+				continue;
+			}
+			JsonObject updateCharacter = updateElement.getAsJsonObject();
+			String name = string(updateCharacter.get("name"));
+			String edition = string(updateCharacter.get("edition"));
+			if (permitted(permissions.getCharacter(), name, edition)) {
+				continue;
+			}
+			for (JsonElement baseElement : baseCharacters) {
+				if (!baseElement.isJsonObject()) {
+					continue;
+				}
+				JsonObject baseCharacter = baseElement.getAsJsonObject();
+				if (!same(name, edition, string(baseCharacter.get("name")), string(baseCharacter.get("edition")))) {
+					continue;
+				}
+				for (String field : CHARACTER_DISPLAY_STATE) {
+					copyField(baseCharacter, updateCharacter, field);
+				}
+				JsonElement baseDeck = baseCharacter.get("attackModifierDeck");
+				JsonElement updateDeck = updateCharacter.get("attackModifierDeck");
+				if (baseDeck != null && baseDeck.isJsonObject() && updateDeck != null && updateDeck.isJsonObject()) {
+					copyField(baseDeck.getAsJsonObject(), updateDeck.getAsJsonObject(), "active");
+				}
+				break;
+			}
+		}
+	}
+
+	private static void copyField(JsonObject from, JsonObject to, String field) {
+		JsonElement value = from.get(field);
+		if (value == null) {
+			to.remove(field);
+		} else {
+			to.add(field, value.deepCopy());
+		}
+	}
+
+	private static JsonArray array(JsonElement element) {
+		return element != null && element.isJsonArray() ? element.getAsJsonArray() : null;
+	}
+
+	private static String string(JsonElement element) {
+		return element != null && element.isJsonPrimitive() ? element.getAsString() : null;
 	}
 
 	/**

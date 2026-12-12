@@ -7,6 +7,8 @@ import java.util.LinkedList;
 import org.junit.jupiter.api.Test;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
 
 import de.champonthis.ghs.server.TestUtils;
 import de.champonthis.ghs.server.model.GameCharacterModel;
@@ -181,5 +183,50 @@ class PermissionChecksTests {
 				.isEqualTo("Permission(s) missing: attackModifiers");
 
 		assertThat(PermissionChecks.check(permissions, game(), copy(game()), gson)).isNull();
+	}
+
+	@Test
+	void checksTheChangeFromItsBaseNotFromTheCurrentGame() {
+		Permissions permissions = new Permissions();
+		permissions.setCharacters(true);
+		permissions.setMonsters(true);
+		JsonObject base = gson.toJsonTree(game()).getAsJsonObject();
+
+		// the current game may have another level by now, the update doesn't have it: not this client's change
+		JsonObject update = base.deepCopy();
+		update.getAsJsonArray("characters").get(0).getAsJsonObject().addProperty("health", 3);
+		assertThat(PermissionChecks.checkChange(permissions, base, update, gson)).isNull();
+
+		update.addProperty("level", 4);
+		assertThat(PermissionChecks.checkChange(permissions, base, update, gson))
+				.isEqualTo("Permission(s) missing: level");
+	}
+
+	@Test
+	void theChangeKeepsTheBasesDisplayStateOfOtherCharacters() {
+		Permissions permissions = new Permissions();
+		permissions.setCharacter(new LinkedList<>());
+		permissions.getCharacter().add(identifier("brute"));
+		permissions.setRound(true);
+		GameModel game = game();
+		game.setState(GameState.NEXT);
+		game.getCharacters().getLast().setAttackModifierDeckVisible(true);
+		JsonObject base = gson.toJsonTree(game).getAsJsonObject();
+
+		JsonObject update = base.deepCopy();
+		update.addProperty("state", "draw");
+		for (JsonElement character : update.getAsJsonArray("characters")) {
+			character.getAsJsonObject().addProperty("attackModifierDeckVisible", false);
+			character.getAsJsonObject().addProperty("itemsVisible", true);
+			character.getAsJsonObject().getAsJsonObject("attackModifierDeck").addProperty("active", false);
+		}
+		assertThat(PermissionChecks.checkChange(permissions, base, update, gson)).isNull();
+		JsonObject brute = update.getAsJsonArray("characters").get(0).getAsJsonObject();
+		JsonObject spellweaver = update.getAsJsonArray("characters").get(1).getAsJsonObject();
+		assertThat(brute.get("itemsVisible").getAsBoolean()).isTrue();
+		assertThat(spellweaver.get("attackModifierDeckVisible").getAsBoolean()).isTrue();
+		assertThat(spellweaver.get("itemsVisible")).isEqualTo(base.getAsJsonArray("characters").get(1)
+				.getAsJsonObject().get("itemsVisible"));
+		assertThat(spellweaver.getAsJsonObject("attackModifierDeck").get("active").getAsBoolean()).isTrue();
 	}
 }
