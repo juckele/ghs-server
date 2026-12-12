@@ -107,6 +107,16 @@ The most recently used games are kept in memory to not read them from the databa
 
 Edit the `application.properties` file in the GHS server configuration folder `<your-home-folder>/.ghs` and add the following line: `ghs-server.ping=<value in seconds>` to enable a forced ping on all clients to the server. This can keep the connection alive in some cases, where you experience regular disconnects.
 
+### API versions
+
+The server states the version of its API and refuses clients below a minimum version. Versions are `MAJOR.MINOR.PATCH` strings like the app's version numbers. A leading `v` and missing parts are accepted (`v1.5` is `1.5.0`), a suffix after `-` or `+` is ignored. An API version is the version of the release that last changed the API, so every API version names a release. The API version of the server is `1.4.0`, the minimum client API version is `0.0.0` by default, so no client is refused. To raise it (e.g. for tests), add `ghs-server.minApiVersion=<version>` to the `application.properties` file in the GHS server configuration folder `<your-home-folder>/.ghs`. An invalid version stops the server on startup.
+
+- Clients send their version as `"api": "<version>"` in every websocket message and as header `X-GHS-API: <version>` in every REST request. A missing or invalid version counts as `0.0.0`.
+- The server adds `"apiVersion": "1.4.0"` to every websocket message and the headers `X-GHS-API` and `X-GHS-Min-API` to every HTTP response.
+- A websocket message below the minimum is answered with a single error and the connection is closed with status `4426`:
+  `{"type":"error","reason":"upgrade-required","apiVersion":"1.4.0","minApiVersion":"1.5.0","message":"This server needs a newer version of Gloomhaven Secretariat. Update the app, then connect again.","serverVersion":"…"}`
+- A REST request to `/game` below the minimum is answered with `426 Upgrade Required` and the same `reason`, `apiVersion`, `minApiVersion` and `message` in the JSON body. Backups are not refused.
+
 ### Enable SSL
 
 If you want to connect to the server from a client using HTTPS (NOTE: this is not the case if you run your own client locally!), the websocket connection will be upgraded to wss by any modern browser. Therefore, connecting to a server on the local network is only possible if SSL is enabled. A self-signed certificate is already included (yes, including a hardcoded password visible to everyone). This is on purpose: it only exists to have an SSL option for a local setup out of the box. It does not protect anything, so for any setup reachable from outside your local network, use your own certificate (see below). So to easily enable SSL, just edit the `application.properties` file in the GHS server configuration folder `<your-home-folder>/.ghs` and add the following line: `server.ssl.enabled=true`. As a self-signed certificate is used, it is untrusted by all modern browsers. To connect, just type `https://{your-ip}:{server-port}` (`https://localhost:8080` with default values) and accept the security warnings. You should then be able to connect using SSL. (This must be done for each client).

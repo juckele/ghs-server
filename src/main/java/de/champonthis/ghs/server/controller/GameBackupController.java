@@ -24,11 +24,12 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 
 import de.champonthis.ghs.server.businesslogic.AccessGuard;
+import de.champonthis.ghs.server.businesslogic.ApiVersion;
 import jakarta.servlet.http.HttpServletRequest;
 
 @RestController
 @RequestMapping("backup")
-@CrossOrigin(origins = "*")
+@CrossOrigin(origins = "*", exposedHeaders = { ApiVersion.HEADER, ApiVersion.MIN_HEADER })
 public class GameBackupController {
 
 	private final String path;
