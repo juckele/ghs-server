@@ -2,10 +2,13 @@ package de.champonthis.ghs.server.businesslogic;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.entry;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import org.junit.jupiter.api.Test;
 
@@ -18,7 +21,10 @@ import de.champonthis.ghs.server.businesslogic.GameSync.Base;
 import de.champonthis.ghs.server.businesslogic.GameSync.Merged;
 import de.champonthis.ghs.server.businesslogic.GameSync.Reason;
 import de.champonthis.ghs.server.businesslogic.GameSync.RejectedException;
+import de.champonthis.ghs.server.businesslogic.GameSync.Reverted;
+import de.champonthis.ghs.server.businesslogic.GameSync.Snapshots;
 import de.champonthis.ghs.server.model.GameModel;
+import de.champonthis.ghs.server.model.Permissions;
 import de.champonthis.ghs.server.socket.model.BuiltOn;
 import de.champonthis.ghs.server.util.GsonConfig;
 
@@ -191,6 +197,238 @@ class GameSyncTests {
 		assertThat(Reason.REJECTED_BASE.wireName()).isEqualTo("rejected-base");
 		assertThat(Reason.UNKNOWN_BASE.wireName()).isEqualTo("unknown-base");
 		assertThat(Reason.PERMISSION.wireName()).isEqualTo("permission");
+		assertThat(Reason.NOT_A_REVERT.wireName()).isEqualTo("not-a-revert");
+	}
+
+
+	private static JsonArray label(String... info) {
+		JsonArray label = new JsonArray();
+		for (String value : info) {
+			label.add(value);
+		}
+		return label;
+	}
+
+	// revisions 7 to 9: 8 sets the level to 4, 9 starts round 2; returns 9, the current game
+	private JsonObject levelThenRound() {
+		store(game(7, 1, 1));
+		store(game(8, 1, 4), "setLevel", "4");
+		JsonObject nine = game(9, 2, 4);
+		store(nine, "nextRound");
+		return nine;
+	}
+
+	private Reverted revert(boolean redo, JsonObject current, Long... revisions) throws RejectedException {
+		return sync.revert(GAME, null, redo, List.of(revisions), Map.of(), current);
+	}
+
+	private static int field(Reverted reverted, String field) {
+		return reverted.merged().game().get(field).getAsInt();
+	}
+
+	@Test
+	void anUndoRevertsTheRevisionsChangeOnTheCurrentGame() throws Exception {
+		Reverted reverted = revert(false, levelThenRound(), 8L);
+		Merged merged = reverted.merged();
+		assertThat(merged.revision()).isEqualTo(10);
+		assertThat(merged.previousRevision()).isEqualTo(9);
+		assertThat(merged.changedGroups()).containsExactly("value:party/level");
+		assertThat(field(reverted, "level")).isEqualTo(1);
+		assertThat(field(reverted, "round")).as("the later change stays").isEqualTo(2);
+		assertThat(merged.game().get("server").getAsBoolean()).isFalse();
+		assertThat(reverted.revertedBy()).containsExactly(entry(8L, 10L));
+		assertThat(reverted.label()).isEqualTo(label("undo", "8"));
+		assertThat(stored).containsExactly(merged.game());
+		assertThat(history.labels(GAME, 9, 10)).containsExactly(label("undo", "8"));
+		assertThat(history.reverts(GAME)).isEqualTo(Map.of(8L, 10L));
+	}
+
+	@Test
+	void theRevisionOffsetOfARevertIsTheCurrentOne() throws Exception {
+		store(game(7, 1, 1));
+		JsonObject eight = game(8, 1, 4);
+		// a revision made by an undo of a client without merge support, which counts it in the offset
+		eight.addProperty("revisionOffset", 2);
+		store(eight);
+		JsonObject current = game(9, 2, 4);
+		current.addProperty("revisionOffset", 2);
+		store(current);
+		assertThat(revert(false, current, 8L).merged().game().get("revisionOffset").getAsLong()).isEqualTo(2);
+	}
+
+	@Test
+	void aLaterChangeToTheSameGroupMakesTheRevertCollide() {
+		store(game(7, 1, 1));
+		store(game(8, 1, 4));
+		JsonObject current = game(9, 1, 5);
+		store(current);
+		assertThatThrownBy(() -> revert(false, current, 8L))
+				.isInstanceOfSatisfying(RejectedException.class, e -> {
+					assertThat(reason(e)).isEqualTo(Reason.COLLISION);
+					assertThat(e.getRejection().groups()).containsExactly("value:party/level");
+				});
+		assertThat(stored).isEmpty();
+		assertThat(history.reverts(GAME)).isEmpty();
+	}
+
+	@Test
+	void revertingARevertedRevisionChangesNothing() throws Exception {
+		Merged first = revert(false, levelThenRound(), 8L).merged();
+		Reverted second = revert(false, first.game(), 8L);
+		assertThat(second.merged()).isNull();
+		assertThat(second.label()).isNull();
+		assertThat(second.revertedBy()).as("names the revert that did it").containsExactly(entry(8L, 10L));
+		assertThat(stored).hasSize(1);
+		assertThat(history.revisions(GAME)).endsWith(10L);
+	}
+
+	@Test
+	void aRedoRevertsTheRevertAndTheRevisionCanBeUndoneAgain() throws Exception {
+		Merged undo = revert(false, levelThenRound(), 8L).merged();
+		Reverted redo = revert(true, undo.game(), 10L);
+		assertThat(redo.merged().revision()).isEqualTo(11);
+		assertThat(field(redo, "level")).isEqualTo(4);
+		assertThat(field(redo, "round")).isEqualTo(2);
+		assertThat(redo.label()).isEqualTo(label("redo", "10"));
+		assertThat(redo.revertedBy()).containsExactly(entry(10L, 11L));
+
+		JsonObject current = redo.merged().game();
+		assertThat(revert(true, current, 10L).merged()).as("two players redoing at once redo once").isNull();
+		Reverted again = revert(false, current, 8L);
+		assertThat(again.merged().revision()).as("8 is back, so undoing it reverts it anew").isEqualTo(12);
+		assertThat(field(again, "level")).isEqualTo(1);
+		assertThat(again.revertedBy()).containsExactly(entry(8L, 12L));
+		assertThat(revert(false, again.merged().game(), 8L).merged()).isNull();
+	}
+
+	@Test
+	void aRedoOfARevisionThatIsNoRevertIsRejected() {
+		JsonObject current = levelThenRound();
+		assertThatThrownBy(() -> revert(true, current, 9L)).isInstanceOfSatisfying(RejectedException.class,
+				e -> assertThat(reason(e)).isEqualTo(Reason.NOT_A_REVERT));
+		assertThat(stored).isEmpty();
+	}
+
+	@Test
+	void severalStepsRevertNewestFirstAsOneRevision() throws Exception {
+		store(game(7, 1, 1));
+		store(game(8, 1, 4));
+		// 9 changes the level again, so only reverting it first lets 8 revert
+		store(game(9, 2, 5));
+		JsonObject current = game(10, 2, 5);
+		current.addProperty("playerCount", 3);
+		store(current);
+		Reverted reverted = revert(false, current, 9L, 8L);
+		assertThat(reverted.merged().revision()).isEqualTo(11);
+		assertThat(field(reverted, "level")).isEqualTo(1);
+		assertThat(field(reverted, "round")).isEqualTo(1);
+		assertThat(field(reverted, "playerCount")).as("a later change stays").isEqualTo(3);
+		assertThat(reverted.label()).isEqualTo(label("undo", "9", "8"));
+		assertThat(reverted.revertedBy()).containsExactly(entry(9L, 11L), entry(8L, 11L));
+		assertThat(stored).hasSize(1);
+	}
+
+	@Test
+	void severalStepsLandTogetherOrNotAtAll() {
+		store(game(7, 1, 1));
+		store(game(8, 1, 4));
+		store(game(9, 2, 4));
+		// another player changes the level after 8
+		JsonObject current = game(10, 2, 5);
+		store(current);
+		assertThatThrownBy(() -> revert(false, current, 9L, 8L)).isInstanceOfSatisfying(RejectedException.class,
+				e -> assertThat(e.getRejection().groups()).containsExactly("value:party/level"));
+		assertThat(stored).as("not even 9's revert, which merged").isEmpty();
+		assertThat(history.reverts(GAME)).isEmpty();
+	}
+
+	@Test
+	void undoingBackPastARedoRestoresTheOlderGame() throws Exception {
+		Merged undo = revert(false, levelThenRound(), 8L).merged();
+		Merged redo = revert(true, undo.game(), 10L).merged();
+		// back to 7: the redo, the undo, 9 and 8
+		Reverted reverted = revert(false, redo.game(), 11L, 10L, 9L, 8L);
+		assertThat(field(reverted, "level")).isEqualTo(1);
+		assertThat(field(reverted, "round")).isEqualTo(1);
+		assertThat(reverted.revertedBy()).containsExactly(entry(11L, 12L), entry(10L, 12L), entry(9L, 12L),
+				entry(8L, 12L));
+	}
+
+	@Test
+	void prunedRevisionsAreRevertedWithTheClientsSnapshots() throws Exception {
+		JsonObject seven = game(7, 1, 1);
+		JsonObject eight = game(8, 1, 4);
+		JsonObject current = game(9, 2, 4);
+		// the server holds only the current game, as after a restart
+		store(current);
+		assertThatThrownBy(() -> revert(false, current, 8L)).isInstanceOfSatisfying(RejectedException.class,
+				e -> assertThat(reason(e)).isEqualTo(Reason.UNKNOWN_BASE));
+
+		Reverted reverted = sync.revert(GAME, null, false, List.of(8L), Map.of(8L, new Snapshots(seven, eight)),
+				current);
+		assertThat(field(reverted, "level")).isEqualTo(1);
+		assertThat(field(reverted, "round")).isEqualTo(2);
+		assertThat(reverted.revertedBy()).containsExactly(entry(8L, 10L));
+	}
+
+	@Test
+	void theServersOwnRevisionsWinOverSnapshots() throws Exception {
+		JsonObject current = levelThenRound();
+		// snapshots that cover 8 and 9, as a client that skipped 8 has
+		Map<Long, Snapshots> snapshots = new HashMap<>();
+		snapshots.put(8L, new Snapshots(game(7, 1, 1), current));
+		Reverted reverted = sync.revert(GAME, null, false, List.of(8L), snapshots, current);
+		assertThat(field(reverted, "round")).isEqualTo(2);
+
+		// without the server's, a client's snapshots that cover several revisions revert them together
+		GameSync restarted = new GameSync(true, manager,
+				new RevisionHistory(64, Duration.ofMinutes(5), clock), clientUpdates, gson);
+		Reverted together = restarted.revert(GAME, null, false, List.of(8L), snapshots, current);
+		assertThat(field(together, "round")).isEqualTo(1);
+		assertThat(field(together, "level")).isEqualTo(1);
+	}
+
+	@Test
+	void aRevisionAfterTheCurrentOneIsUnknown() {
+		JsonObject current = levelThenRound();
+		assertThatThrownBy(() -> revert(false, current, 10L)).isInstanceOfSatisfying(RejectedException.class,
+				e -> assertThat(reason(e)).isEqualTo(Reason.UNKNOWN_BASE));
+	}
+
+	@Test
+	void permissionsAreCheckedOnTheChangeReverted() {
+		JsonObject current = levelThenRound();
+		Permissions permissions = new Permissions();
+		permissions.setRound(true);
+		assertThatThrownBy(() -> sync.revert(GAME, permissions, false, List.of(8L), Map.of(), current))
+				.isInstanceOfSatisfying(RejectedException.class, e -> {
+					assertThat(reason(e)).isEqualTo(Reason.PERMISSION);
+					assertThat(e.getRejection().message()).isEqualTo("Permission(s) missing: level");
+				});
+		assertThat(stored).isEmpty();
+	}
+
+	@Test
+	void aRevisionIsRevertedIfItsLastRevertIsntRevertedInTurn() {
+		assertThat(GameSync.revertedBy(Map.of(), 8)).isNull();
+		assertThat(GameSync.revertedBy(Map.of(8L, 10L), 8)).isEqualTo(10);
+		// redone
+		assertThat(GameSync.revertedBy(Map.of(8L, 10L, 10L, 11L), 8)).isNull();
+		assertThat(GameSync.revertedBy(Map.of(8L, 10L, 10L, 11L), 10)).isEqualTo(11);
+		// the redo undone
+		assertThat(GameSync.revertedBy(Map.of(8L, 10L, 10L, 11L, 11L, 12L), 8)).isEqualTo(10);
+	}
+
+	@Test
+	void anUndoBuiltOnARejectedUpdateIsRejected() throws Exception {
+		clientUpdates.reject(GAME, "a", 2);
+		assertThatThrownBy(() -> sync.checkBuiltOn(GAME, "a", new BuiltOn(BuiltOn.Kind.SEQ, 2)))
+				.isInstanceOfSatisfying(RejectedException.class,
+						e -> assertThat(reason(e)).isEqualTo(Reason.REJECTED_BASE));
+		// its own base is the revision it reverts, nothing else is looked up
+		sync.checkBuiltOn(GAME, "a", new BuiltOn(BuiltOn.Kind.SEQ, 1));
+		sync.checkBuiltOn(GAME, "a", new BuiltOn(BuiltOn.Kind.REV, 99));
+		sync.checkBuiltOn(GAME, "a", null);
 	}
 
 }

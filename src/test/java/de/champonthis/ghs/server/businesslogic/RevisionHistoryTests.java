@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.LongStream;
 
 import org.junit.jupiter.api.Test;
@@ -157,5 +158,48 @@ class RevisionHistoryTests {
 		history.store(1, 9, game(9, 3), label);
 		history.store(1, 9, game(9, 3));
 		assertThat(history.labels(1, 8, 9)).containsExactly(label);
+	}
+
+	@Test
+	void revertsAreRecordedAndALaterRevertReplacesAnEarlierOne() {
+		history.recordReverts(1, List.of(8L, 7L), 9);
+		assertThat(history.reverts(1)).isEqualTo(Map.of(8L, 9L, 7L, 9L));
+		assertThat(history.reverts(2)).isEmpty();
+		// 9 redone by 10, then 8 reverted again by 11
+		history.recordReverts(1, List.of(9L), 10);
+		history.recordReverts(1, List.of(8L), 11);
+		assertThat(history.reverts(1)).isEqualTo(Map.of(7L, 9L, 8L, 11L, 9L, 10L));
+	}
+
+	@Test
+	void revertRecordsOutliveTheRevisionsForADay() {
+		history.store(1, 8, game(8, 0));
+		history.recordReverts(1, List.of(7L), 8);
+		clock.advance(Duration.ofHours(1));
+		assertThat(history.revisions(1)).isEmpty();
+		assertThat(history.reverts(1)).containsEntry(7L, 8L);
+		clock.advance(HandledSeqs.MAX_AGE);
+		history.prune();
+		assertThat(history.reverts(1)).isEmpty();
+	}
+
+	@Test
+	void revertRecordsArePrunedByCountOldestRevisionFirst() {
+		LongStream.rangeClosed(1, RevisionHistory.MAX_REVERTS + 2)
+				.forEach(revision -> history.recordReverts(1, List.of(revision), 5000 + revision));
+		Map<Long, Long> reverts = history.reverts(1);
+		assertThat(reverts).hasSize(RevisionHistory.MAX_REVERTS).doesNotContainKeys(1L, 2L).containsKey(3L);
+	}
+
+	@Test
+	void storingALowerRevisionDropsTheRevertsMadeAfterIt() {
+		history.recordReverts(1, List.of(4L), 5);
+		history.recordReverts(1, List.of(6L), 7);
+		// the newest revision stored again, as a play time update does, keeps them
+		history.store(1, 7, game(7, 0));
+		assertThat(history.reverts(1)).containsOnlyKeys(4L, 6L);
+		// an older game loaded
+		history.store(1, 5, game(5, 0));
+		assertThat(history.reverts(1)).isEqualTo(Map.of(4L, 5L));
 	}
 }
