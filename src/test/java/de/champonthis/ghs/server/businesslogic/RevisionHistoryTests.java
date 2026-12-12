@@ -8,6 +8,7 @@ import java.util.stream.LongStream;
 
 import org.junit.jupiter.api.Test;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 
 class RevisionHistoryTests {
@@ -142,4 +143,19 @@ class RevisionHistoryTests {
 		assertThat(small.revisions(1)).isEmpty();
 	}
 
+
+	@Test
+	void labelsAreKeptWithTheirRevisions() {
+		JsonArray label = new JsonArray();
+		label.add("nextRound");
+		history.store(1, 7, game(7, 1));
+		history.store(1, 8, game(8, 2), label);
+		history.store(1, 9, game(9, 2));
+		assertThat(history.labels(1, 7, 9)).containsExactly(label);
+		assertThat(history.labels(1, 8, 9)).isEmpty();
+		// storing the newest revision again without a label, as a play time update does, keeps it
+		history.store(1, 9, game(9, 3), label);
+		history.store(1, 9, game(9, 3));
+		assertThat(history.labels(1, 8, 9)).containsExactly(label);
+	}
 }

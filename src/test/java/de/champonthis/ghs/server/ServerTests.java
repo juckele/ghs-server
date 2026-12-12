@@ -40,19 +40,19 @@ import de.champonthis.ghs.server.businesslogic.Manager;
 class ServerTests {
 
 	@LocalServerPort
-	private int port;
+	int port;
 
-	private RestClient restClient;
+	RestClient restClient;
 
-	private StandardWebSocketClient wsClient;
-	private String wsUrl;
+	StandardWebSocketClient wsClient;
+	String wsUrl;
 
 	// Each test uses a unique code to avoid cross-test state
-	private String gameCode;
+	String gameCode;
 
 	// websocket timeouts
-	private final int defaultTimeout = 5;
-	private final int shortTimeout = 1;
+	final int defaultTimeout = 5;
+	final int shortTimeout = 1;
 
 	@BeforeEach
 	void setUp() {
@@ -1234,7 +1234,7 @@ class ServerTests {
 		assertThat(secondResp.getStatusCode()).isEqualTo(HttpStatus.NOT_MODIFIED);
 	}
 
-	private static boolean serverFlag(JsonObject message) {
+	static boolean serverFlag(JsonObject message) {
 		assertThat(message).isNotNull();
 		return message.getAsJsonObject("payload").get("server").getAsBoolean();
 	}

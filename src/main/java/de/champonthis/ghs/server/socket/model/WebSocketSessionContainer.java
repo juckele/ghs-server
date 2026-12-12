@@ -9,6 +9,7 @@ import org.springframework.web.socket.adapter.NativeWebSocketSession;
 import org.springframework.web.socket.handler.ConcurrentWebSocketSessionDecorator;
 import org.springframework.web.socket.handler.SessionLimitExceededException;
 
+import de.champonthis.ghs.server.businesslogic.GameSync;
 import jakarta.websocket.Session;
 import lombok.Getter;
 import lombok.Setter;
@@ -27,6 +28,15 @@ public class WebSocketSessionContainer {
 	// the seq of the message being handled, an error about it acknowledges it
 	@Setter
 	private volatile Long messageSeq;
+	// with the merge switch on, the base assumed for an update that names none: the last game state sent to the
+	// session, or its own last update if it sent one since
+	@Setter
+	private volatile GameSync.Base guessedBase;
+	// the session's last merged update, and the revision it gave it, for the base guessed for its next update
+	@Setter
+	private volatile GameSync.Base ownUpdate;
+	@Setter
+	private volatile long ownUpdateRevision;
 	private final WebSocketSession session;
 	// sessions are written from several threads (websocket handlers, REST), the decorator serializes the sends
 	private final WebSocketSession sender;

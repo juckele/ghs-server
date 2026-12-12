@@ -23,11 +23,13 @@ import de.champonthis.ghs.server.TestUtils.TestHandler;
 
 /**
  * How the server should treat clients that change the same game at the same time.
- * This fails today: the server keeps one whole game per code, takes any update with a
- * higher revision, and drops an update with the current revision without telling its
- * sender. The client-side scenarios are in the client repository, e2e/multiuser.
+ * With the merge switch off this fails: the server keeps one whole game per code, takes
+ * any update with a higher revision, and drops an update with the current revision
+ * without telling its sender. With it on, as here, the server merges each update into
+ * the current game state. The client-side scenarios are in the client repository,
+ * e2e/multiuser.
  */
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = "ghs-server.merge=true")
 @ActiveProfiles("test")
 class MultiUserConflictTests {
 

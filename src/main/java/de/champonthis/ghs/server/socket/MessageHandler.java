@@ -5,6 +5,7 @@ import java.util.LinkedList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.springframework.beans.factory.annotation.Value;
@@ -17,10 +18,12 @@ import org.springframework.web.socket.WebSocketSession;
 import org.springframework.web.socket.handler.TextWebSocketHandler;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
+import de.champonthis.ghs.server.businesslogic.GameSync;
 import de.champonthis.ghs.server.businesslogic.HandledSeqs;
 import de.champonthis.ghs.server.businesslogic.Manager;
 import de.champonthis.ghs.server.businesslogic.PermissionChecks;
@@ -41,6 +44,9 @@ public class MessageHandler extends TextWebSocketHandler {
 	// the version of the multi-user resilience protocol the server advertises when it merges
 	public static final int MUR_VERSION = 1;
 
+	// the messages that carry a game state a client applies
+	private static final Set<String> GAME_STATES = Set.of("game", "game-undo", "game-redo");
+
 	// ordered by connection, the first session of a game is its server session
 	private final List<WebSocketSessionContainer> webSocketSessions = new CopyOnWriteArrayList<>();
 
@@ -52,17 +58,17 @@ public class MessageHandler extends TextWebSocketHandler {
 	private final boolean isPublic;
 	private final boolean debug;
 	private final Integer ping;
-	// merge updates as the multi-user resilience design describes, off by default
-	private final boolean merge;
+	// merges updates as the multi-user resilience design describes, behind the switch ghs-server.merge
+	private final GameSync gameSync;
 
 	public MessageHandler(
 			@Value("${build.version}") String buildVersion,
 			@Value("${ghs-server.public:false}") boolean isPublic,
 			@Value("${ghs-server.debug:false}") boolean debug,
 			@Value("${ghs-server.ping:}") Integer ping,
-			@Value("${ghs-server.merge:false}") boolean merge,
 			Manager manager,
 			HandledSeqs handledSeqs,
+			GameSync gameSync,
 			Gson gson) {
 		this.manager = manager;
 		this.handledSeqs = handledSeqs;
@@ -71,7 +77,7 @@ public class MessageHandler extends TextWebSocketHandler {
 		this.isPublic = isPublic;
 		this.debug = debug;
 		this.ping = ping;
-		this.merge = merge;
+		this.gameSync = gameSync;
 	}
 
 	@Override
@@ -93,9 +99,16 @@ public class MessageHandler extends TextWebSocketHandler {
 			try {
 				// the server session might have changed
 				synchronized (manager.gameLock(gameId)) {
-					GameModel game = manager.getGame(gameId);
-					if (game != null) {
-						broadcastGame(gameId, null, "game-update", game, null);
+					if (gameSync.isEnabled()) {
+						JsonObject game = gameSync.current(gameId);
+						if (game != null) {
+							broadcastGame(gameId, null, "game-update", game, null);
+						}
+					} else {
+						GameModel game = manager.getGame(gameId);
+						if (game != null) {
+							broadcastGame(gameId, null, "game-update", game, null);
+						}
 					}
 				}
 			} catch (Exception e) {
@@ -150,7 +163,21 @@ public class MessageHandler extends TextWebSocketHandler {
 						if (game.getRevision() != null && !Manager.validRevision(game.getRevision())) {
 							sendError(session, "invalid revision");
 						}
-						gameId = manager.createGameForCode(gameCode, game);
+						if (gameSync.isEnabled()) {
+							// kept as sent, so fields the server doesn't model survive and diffs see no difference
+							// in how the server would write the game
+							JsonElement payload = messageObject.get("payload");
+							if (game.getRevision() == null) {
+								game.setRevision(-1L);
+							}
+							// written once to check it as before the merge
+							JsonObject written = gson.toJsonTree(game).getAsJsonObject();
+							gameId = manager.createGameForCode(gameCode,
+									payload != null && payload.isJsonObject() ? payload.getAsJsonObject().deepCopy()
+											: written);
+						} else {
+							gameId = manager.createGameForCode(gameCode, game);
+						}
 						// the code might have been created in the meantime
 						permissions = manager.getPermissionsByGameCode(gameCode);
 					} else {
@@ -227,6 +254,10 @@ public class MessageHandler extends TextWebSocketHandler {
 			case GAME:
 			case GAME_UNDO:
 			case GAME_REDO:
+				if (gameSync.isEnabled()) {
+					handleMergedUpdate(session, messageObject, fields, type, gameId, permissions);
+					break;
+				}
 				if (fields.seq() != null) {
 					if (handledSeqs.isHandled(gameId, fields.client(), fields.seq())) {
 						// a resend after a reconnect of an update already handled, only acknowledged
@@ -285,6 +316,16 @@ public class MessageHandler extends TextWebSocketHandler {
 					sendError(session, "invalid game payload");
 				}
 
+				if (gameSync.isEnabled()) {
+					// play time only, on the game as stored
+					JsonObject playTime = gameSync.current(gameId);
+					playTime.addProperty("playSeconds", updateGame.getPlaySeconds());
+					playTime.addProperty("server", false);
+					manager.setGameJson(gameId, playTime, null);
+					broadcastGame(gameId, session, "game-update", playTime, null);
+					break;
+				}
+
 				game.setPlaySeconds(updateGame.getPlaySeconds());
 				game.setServer(false);
 				manager.setGame(gameId, game);
@@ -341,7 +382,11 @@ public class MessageHandler extends TextWebSocketHandler {
 				manager.saveGameCode(permissionGameCode, gson.toJson(permissionPermissions), gameId);
 				break;
 			case REQUEST_GAME:
-				sendGame(session, game, merge && fields.client() != null);
+				if (gameSync.isEnabled()) {
+					sendGame(session, gameId, fields.client() != null);
+				} else {
+					sendGame(session, game);
+				}
 
 				JsonObject permissionsResponse = new JsonObject();
 				permissionsResponse.addProperty("type", "permissions");
@@ -405,24 +450,192 @@ public class MessageHandler extends TextWebSocketHandler {
 		}
 	}
 
-	// the game as it is, to the session only
-	private void sendGame(WebSocketSession session, GameModel game) throws IOException {
-		sendGame(session, game, false);
+	/**
+	 * An update ({@code game}, {@code game-undo}, {@code game-redo}) with the merge switch on. Its base is what
+	 * it names in {@code builtOn}, or for a client that names none the last game state sent to the session, or
+	 * the session's last update if it sent one since. The update's change since its base is merged into the
+	 * current game state and stored as the next revision, which goes to every other session as before, and back
+	 * to the sender if it numbers its updates, or if others' changes were merged in. A rejected update gets a
+	 * {@code rejected} message and the current game state, or for a client that doesn't number its updates
+	 * {@code invalid revision} and the current game state.
+	 */
+	private void handleMergedUpdate(WebSocketSession session, JsonObject messageObject, SyncFields fields,
+			MessageType type, long gameId, Permissions permissions) throws Exception {
+		WebSocketSessionContainer container = findContainer(session);
+		String client = fields.client();
+		Long seq = fields.seq();
+		if (seq != null) {
+			if (handledSeqs.isHandled(gameId, client, seq)) {
+				// a resend after a reconnect of an update already handled, only acknowledged
+				sendGame(session, gameId, false);
+				return;
+			}
+			boolean known = handledSeqs.lastHandled(gameId, client) > 0;
+			handledSeqs.handled(gameId, client, seq);
+			// rejected until merged, so that an update that fails is a rejected base too
+			gameSync.rejected(gameId, client, seq);
+			if (!known && seq > 1) {
+				// the server lost its record of the client, it can't tell whether this resend already landed
+				if (debug) {
+					System.err.println("rejected " + type(type) + " seq " + seq + " of " + client + " in game "
+							+ gameId + ": not-confirmed");
+				}
+				reject(session, gameId, seq, GameSync.Rejection.of(GameSync.Reason.NOT_CONFIRMED));
+				return;
+			}
+		}
+
+		JsonElement payload = messageObject.get("payload");
+		if (payload == null || payload.isJsonNull()) {
+			sendError(session, "'payload' missing");
+		}
+
+		GameModel gameUpdate = payload.isJsonObject() ? gson.fromJson(payload, GameModel.class) : null;
+
+		if (gameUpdate == null) {
+			sendError(session, "invalid game payload");
+		}
+
+		if (!Manager.validRevision(gameUpdate.getRevision())) {
+			sendError(session, "invalid revision");
+		}
+
+		JsonObject update = payload.getAsJsonObject();
+		JsonObject current = gameSync.current(gameId);
+		JsonElement undoinfo = messageObject.get("undoinfo");
+		GameSync.Base base;
+		GameSync.Merged merged;
+		try {
+			GameSync.Base guess = container == null ? null
+					: gameSync.guess(gameId, gameUpdate.getRevision(), container.getOwnUpdate(),
+							container.getOwnUpdateRevision(), container.getGuessedBase());
+			base = gameSync.base(gameId, client, fields.builtOn(), sentBase(messageObject), guess, current);
+			merged = gameSync.merge(gameId, permissions, base, update, current, undoinfo);
+		} catch (GameSync.RejectedException e) {
+			GameSync.Rejection rejection = e.getRejection();
+			if (debug) {
+				System.err.println("rejected " + type(type) + (seq != null ? " seq " + seq + " of " + client : "")
+						+ " in game " + gameId + ": " + rejection.reason().wireName() + " " + rejection.groups()
+						+ (rejection.message() != null ? " " + rejection.message() : ""));
+			}
+			if (seq != null) {
+				reject(session, gameId, seq, rejection);
+			} else if (rejection.reason() == GameSync.Reason.PERMISSION) {
+				// as before the merge
+				sendError(session, rejection.message());
+			} else {
+				// a client without merge support undoes its last step on this error, then applies the game
+				sendError(session, "invalid revision", false);
+				sendGame(session, gameId, false);
+			}
+			return;
+		}
+
+		if (seq != null) {
+			gameSync.accepted(gameId, client, seq, update, merged);
+		}
+		if (container != null) {
+			// the session's next update is assumed to be built on this one
+			GameSync.Base own = new GameSync.Base(update, merged.revision());
+			container.setGuessedBase(own);
+			container.setOwnUpdate(own);
+			container.setOwnUpdateRevision(gameUpdate.getRevision());
+		}
+
+		JsonObject undoInfo = new JsonObject();
+		undoInfo.add("undoinfo", undoinfo);
+		undoInfo.add("revision", messageObject.get("revision"));
+		undoInfo.add("undolength", messageObject.get("undolength"));
+		broadcastGame(gameId, session, type(type), merged.game(), undoInfo);
+
+		if (seq != null) {
+			// the sender gets its ack with the merged game; an undo or redo as a plain game, its own undo and redo
+			// stacks already moved
+			JsonObject own = new JsonObject();
+			if (type == MessageType.GAME && undoinfo != null && !undoinfo.isJsonNull()) {
+				own.add("undoinfo", undoinfo);
+			}
+			sendGameMessage(session, gameId, "game", merged.game(), own);
+		} else if (merged.previousRevision() > base.revision()) {
+			// a client without merge support doesn't have the changes merged in, it gets them labelled as theirs,
+			// it already logged its own change
+			JsonObject label = new JsonObject();
+			JsonElement mergedIn = gameSync.mergedInLabel(gameId, base, merged);
+			if (mergedIn != null) {
+				label.add("undoinfo", mergedIn);
+			}
+			sendGameMessage(session, gameId, "game", merged.game(), label);
+		}
+	}
+
+	// the game state a client sent as the base of its update, for one the server pruned or lost
+	private static JsonObject sentBase(JsonObject messageObject) {
+		JsonElement base = messageObject.get("base");
+		return base != null && base.isJsonObject() ? base.getAsJsonObject() : null;
 	}
 
 	/**
-	 * The game as it is, to the session only. {@code advertise} tells a client that sent its id that the server
-	 * merges: {@code "mur": 1} beside {@code type}, on the reply to {@code request-game}.
+	 * Tells the sender its update was rejected and sends it the current game state. Both acknowledge the update.
 	 */
-	private void sendGame(WebSocketSession session, GameModel game, boolean advertise) throws IOException {
+	private void reject(WebSocketSession session, long gameId, long seq, GameSync.Rejection rejection)
+			throws IOException {
+		JsonObject rejected = new JsonObject();
+		rejected.addProperty("type", "rejected");
+		rejected.addProperty("seq", seq);
+		rejected.addProperty("reason", rejection.reason().wireName());
+		if (!rejection.groups().isEmpty()) {
+			JsonArray groups = new JsonArray();
+			rejection.groups().forEach(groups::add);
+			rejected.add("groups", groups);
+		}
+		if (rejection.message() != null) {
+			rejected.addProperty("message", rejection.message());
+		}
+		rejected.addProperty("serverVersion", buildVersion);
+		send(session, rejected);
+		sendGame(session, gameId, false);
+	}
+
+	// the game as it is, to the session only
+	private void sendGame(WebSocketSession session, GameModel game) throws IOException {
 		JsonObject gameResponse = new JsonObject();
 		gameResponse.addProperty("type", "game");
-		if (advertise) {
-			gameResponse.addProperty("mur", MUR_VERSION);
-		}
 		gameResponse.add("payload", gson.toJsonTree(game));
 		gameResponse.addProperty("serverVersion", buildVersion);
 		send(session, gameResponse);
+	}
+
+	/**
+	 * With the merge switch on, the game as stored, to the session only. {@code advertise} tells a client that
+	 * sent its id that the server merges: {@code "mur": 1} beside {@code type}, on the reply to
+	 * {@code request-game}.
+	 */
+	private void sendGame(WebSocketSession session, long gameId, boolean advertise) throws IOException {
+		JsonObject additional = new JsonObject();
+		if (advertise) {
+			additional.addProperty("mur", MUR_VERSION);
+		}
+		sendGameMessage(session, gameId, type(MessageType.GAME), gameSync.current(gameId), additional);
+	}
+
+	// a game state to the session only, with its server flag; the base guessed for the session's next update
+	private void sendGameMessage(WebSocketSession session, long gameId, String type, JsonObject game,
+			JsonObject additional) throws IOException {
+		WebSocketSessionContainer container = findContainer(session);
+		JsonObject payload = game.deepCopy();
+		payload.addProperty("server", container != null && container == serverContainer(gameId));
+		setPing(payload);
+		JsonObject response = new JsonObject();
+		response.addProperty("type", type);
+		if (additional != null) {
+			additional.entrySet().forEach(entry -> response.add(entry.getKey(), entry.getValue()));
+		}
+		response.add("payload", payload);
+		response.addProperty("serverVersion", buildVersion);
+		if (container != null) {
+			container.setGuessedBase(new GameSync.Base(payload, revision(payload)));
+		}
+		send(session, response);
 	}
 
 	/**
@@ -431,11 +644,26 @@ public class MessageHandler extends TextWebSocketHandler {
 	 */
 	public void broadcastGame(long gameId, WebSocketSession exclude, String type, GameModel game,
 			JsonObject additional) {
-		WebSocketSessionContainer serverContainer = serverContainer(gameId);
 		game.setServer(false);
 		game.setServerPing(ping);
-		// serialized once, only the server flag differs per session
-		JsonObject payload = gson.toJsonTree(game).getAsJsonObject();
+		broadcastGame(gameId, exclude, type, gson.toJsonTree(game).getAsJsonObject(), additional);
+	}
+
+	/**
+	 * Sends the game, a JSON tree that isn't changed, to all sessions of the game except {@code exclude}, each
+	 * with its own server flag and ack. With the merge switch on, a game state ({@code game}, {@code game-undo},
+	 * {@code game-redo}) becomes the base guessed for each session's next update.
+	 */
+	public void broadcastGame(long gameId, WebSocketSession exclude, String type, JsonObject game,
+			JsonObject additional) {
+		WebSocketSessionContainer serverContainer = serverContainer(gameId);
+		// copied once, only the server flag differs per session
+		JsonObject payload = game.deepCopy();
+		payload.addProperty("server", false);
+		setPing(payload);
+		GameSync.Base sent = gameSync.isEnabled() && GAME_STATES.contains(type)
+				? new GameSync.Base(payload.deepCopy(), revision(payload))
+				: null;
 		JsonObject response = new JsonObject();
 		response.addProperty("type", type);
 		response.add("payload", payload);
@@ -448,8 +676,30 @@ public class MessageHandler extends TextWebSocketHandler {
 				continue;
 			}
 			payload.addProperty("server", container == serverContainer);
+			if (sent != null) {
+				container.setGuessedBase(sent);
+			}
 			send(container, response);
 		}
+	}
+
+	private void setPing(JsonObject payload) {
+		if (ping != null) {
+			payload.addProperty("serverPing", ping);
+		} else {
+			payload.remove("serverPing");
+		}
+	}
+
+	private static long revision(JsonObject game) {
+		JsonElement revision = game.get("revision");
+		return revision != null && revision.isJsonPrimitive() && revision.getAsJsonPrimitive().isNumber()
+				? revision.getAsLong()
+				: 0;
+	}
+
+	private static String type(MessageType type) {
+		return type.toString().toLowerCase(Locale.ROOT).replace('_', '-');
 	}
 
 	/**

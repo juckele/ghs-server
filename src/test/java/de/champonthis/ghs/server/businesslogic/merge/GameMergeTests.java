@@ -225,6 +225,16 @@ class GameMergeTests {
 		mergesBoth(edits("-" + GUARD_2), edits(GUARD_1 + "/health=1"), "presence:gh-bandit-guard/2");
 	}
 
+	/**
+	 * Identical changes collide by design: two clients that each remove the same dead standee, as each client's
+	 * automatic removal can, get the later removal rejected, though the game ends up as both wanted.
+	 */
+	@Test
+	void twoRemovalsOfTheSameDeadStandeeCollide() {
+		JsonObject removal = small("-" + GUARD_3);
+		rejects(removal, removal, "presence:gh-bandit-guard/3");
+	}
+
 	@Test
 	void removingADeadStandeeLandsEvenIfItWasMarkedMeanwhile() {
 		JsonObject removal = small("-" + GUARD_3);

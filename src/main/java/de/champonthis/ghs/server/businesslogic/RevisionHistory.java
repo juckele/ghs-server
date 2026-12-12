@@ -16,6 +16,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
@@ -31,7 +32,8 @@ public class RevisionHistory {
 	public static final int DEFAULT_MAX_REVISIONS = 64;
 	public static final long DEFAULT_MAX_SECONDS = 5 * 60;
 
-	private record Entry(long revision, Instant storedAt, String game) {
+	// label is the update's undoinfo, serialized, null if it had none
+	private record Entry(long revision, Instant storedAt, String game, String label) {
 	}
 
 	private final int maxRevisions;
@@ -59,19 +61,32 @@ public class RevisionHistory {
 	 * does, drops the revisions from there on.
 	 */
 	public void store(long gameId, long revision, String game) {
+		store(gameId, revision, game, null);
+	}
+
+	/**
+	 * Stores the game as {@link #store(long, long, String)} does, with the label ({@code undoinfo}) of the update
+	 * that made it. Storing the newest revision again without a label keeps its label.
+	 */
+	public void store(long gameId, long revision, String game, JsonElement label) {
+		String labelJson = label != null && !label.isJsonNull() ? label.toString() : null;
 		Instant now = clock.instant();
 		games.compute(gameId, (id, entries) -> {
 			if (entries == null) {
 				entries = new ArrayDeque<>();
 			}
 			Instant storedAt = now;
+			String keptLabel = labelJson;
 			while (!entries.isEmpty() && entries.peekLast().revision() >= revision) {
 				Entry dropped = entries.pollLast();
 				if (dropped.revision() == revision) {
 					storedAt = dropped.storedAt();
+					if (keptLabel == null) {
+						keptLabel = dropped.label();
+					}
 				}
 			}
-			entries.addLast(new Entry(revision, storedAt, game));
+			entries.addLast(new Entry(revision, storedAt, game, keptLabel));
 			prune(entries, now);
 			return entries.isEmpty() ? null : entries;
 		});
@@ -85,6 +100,16 @@ public class RevisionHistory {
 		String game = read(gameId, entries -> entries.stream().filter(entry -> entry.revision() == revision)
 				.map(Entry::game).findFirst().orElse(null), null);
 		return Optional.ofNullable(game).map(json -> JsonParser.parseString(json).getAsJsonObject());
+	}
+
+	/**
+	 * The labels ({@code undoinfo}) of the revisions after {@code after} up to {@code upTo} that the history holds
+	 * and that have one, oldest first, each a new tree.
+	 */
+	public List<JsonElement> labels(long gameId, long after, long upTo) {
+		return read(gameId, entries -> entries.stream()
+				.filter(entry -> entry.revision() > after && entry.revision() <= upTo && entry.label() != null)
+				.map(entry -> JsonParser.parseString(entry.label())).toList(), List.of());
 	}
 
 	/**
