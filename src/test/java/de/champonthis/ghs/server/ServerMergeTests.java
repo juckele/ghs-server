@@ -59,6 +59,32 @@ class ServerMergeTests extends ServerTests {
 	}
 
 	/**
+	 * A REST update whose revision names a base the server no longer holds is a conflict, not a bad request.
+	 */
+	@Override
+	@Test
+	void restStaleRevisionIsRejected() throws Exception {
+		TestHandler wsHandler = connectAndRequestGame(gameCode, wsClient, wsUrl);
+		wsHandler.waitForType("game", defaultTimeout);
+		wsHandler.session.close();
+
+		HttpHeaders headers = new HttpHeaders();
+		headers.set(HttpHeaders.AUTHORIZATION, gameCode);
+		headers.setContentType(MediaType.APPLICATION_JSON);
+		JsonObject game = storedGame();
+		long revision = game.get("revision").getAsLong();
+
+		game.addProperty("revision", revision + 1);
+		assertThat(restPost(restClient, "/game", game.toString(), headers).getStatusCode()).isEqualTo(HttpStatus.OK);
+
+		// built on the revision before the game's first one, which the server never had
+		game.addProperty("revision", revision);
+		ResponseEntity<String> staleResp = restPost(restClient, "/game", game.toString(), headers);
+		assertThat(staleResp.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+		assertThat(staleResp.getBody()).contains("unknown-base");
+	}
+
+	/**
 	 * A stale update without changes of its own merges as nothing: no error, and the change it missed survives.
 	 */
 	@Override

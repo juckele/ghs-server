@@ -20,9 +20,11 @@ import org.springframework.web.server.ResponseStatusException;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
+import de.champonthis.ghs.server.businesslogic.GameSync;
 import de.champonthis.ghs.server.businesslogic.Manager;
 import de.champonthis.ghs.server.businesslogic.PermissionChecks;
 import de.champonthis.ghs.server.model.GameCharacterModel;
@@ -31,6 +33,7 @@ import de.champonthis.ghs.server.model.GameState;
 import de.champonthis.ghs.server.model.Identifier;
 import de.champonthis.ghs.server.model.Permissions;
 import de.champonthis.ghs.server.socket.MessageHandler;
+import de.champonthis.ghs.server.socket.model.BuiltOn;
 
 @RestController
 @RequestMapping("game")
@@ -40,6 +43,7 @@ public class GameController {
 	private final Manager manager;
 	private final Gson gson;
 	private final MessageHandler messageHandler;
+	private final GameSync gameSync;
 	private final boolean isPublic;
 	private final Integer ping;
 
@@ -48,10 +52,12 @@ public class GameController {
 			@Value("${ghs-server.ping:}") Integer ping,
 			Manager manager,
 			Gson gson,
-			MessageHandler messageHandler) {
+			MessageHandler messageHandler,
+			GameSync gameSync) {
 		this.manager = manager;
 		this.gson = gson;
 		this.messageHandler = messageHandler;
+		this.gameSync = gameSync;
 		this.isPublic = isPublic;
 		this.ping = ping;
 	}
@@ -89,7 +95,25 @@ public class GameController {
 
 	@GetMapping(produces = { MediaType.APPLICATION_JSON_VALUE })
 	public String requestGame(@RequestHeader(name = HttpHeaders.AUTHORIZATION) String gameCode) {
-		return gson.toJson(getGame(getGameId(gameCode, true)));
+		long gameId = getGameId(gameCode, true);
+		if (gameSync.isEnabled()) {
+			// as stored, with the fields the server doesn't model
+			JsonObject game = gameSync.current(gameId);
+			if (game == null) {
+				throw new ResponseStatusException(HttpStatus.NO_CONTENT);
+			}
+			return gson.toJson(withPing(game));
+		}
+		return gson.toJson(getGame(gameId));
+	}
+
+	private JsonObject withPing(JsonObject game) {
+		if (ping != null) {
+			game.addProperty("serverPing", ping);
+		} else {
+			game.remove("serverPing");
+		}
+		return game;
 	}
 
 	@PostMapping(produces = { MediaType.APPLICATION_JSON_VALUE })
@@ -111,8 +135,88 @@ public class GameController {
 		}
 
 		synchronized (manager.gameLock(gameId)) {
+			if (gameSync.isEnabled()) {
+				return mergeGame(gameId, permissions, payload, silent.isPresent() && silent.get());
+			}
 			return updateGame(gameId, permissions, payload, silent.isPresent() && silent.get());
 		}
+	}
+
+	/**
+	 * With the merge switch on, a whole game state merges like a websocket update. Its base is the revision named
+	 * in {@code builtOn} beside {@code game}, or the revision before the update's own, as clients number their
+	 * updates; a revision beyond the current one is built on the current game state. A collision, or a base the
+	 * server no longer holds, answers 409 Conflict.
+	 */
+	private String mergeGame(long gameId, Permissions permissions, String payload, boolean silent) {
+		JsonObject update;
+		JsonElement undoInfo = null;
+		BuiltOn builtOn = null;
+		try {
+			JsonObject data = JsonParser.parseString(payload).getAsJsonObject();
+			if (data.has("game")) {
+				update = data.get("game").getAsJsonObject();
+				if (data.has("undoinfo")) {
+					undoInfo = data.get("undoinfo").getAsJsonArray();
+				}
+				if (data.has("builtOn") && !data.get("builtOn").isJsonNull()) {
+					builtOn = BuiltOn.parse(data.get("builtOn").getAsString());
+				}
+			} else {
+				update = data;
+			}
+			GameModel gameUpdate = gson.fromJson(update, GameModel.class);
+			if (gameUpdate == null) {
+				throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "invalid game payload");
+			}
+			if (!Manager.validRevision(gameUpdate.getRevision())) {
+				throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+						"invalid revision: " + gameUpdate.getRevision());
+			}
+			if (builtOn == null) {
+				builtOn = new BuiltOn(BuiltOn.Kind.REV, gameUpdate.getRevision() - 1);
+			}
+		} catch (ResponseStatusException e) {
+			throw e;
+		} catch (Exception e) {
+			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "invalid game payload");
+		}
+
+		JsonObject current = gameSync.current(gameId);
+		if (current == null) {
+			throw new ResponseStatusException(HttpStatus.NO_CONTENT);
+		}
+		GameSync.Merged merged;
+		try {
+			JsonElement currentRevision = current.get("revision");
+			GameSync.Base base = currentRevision != null && currentRevision.isJsonPrimitive()
+					&& builtOn.number() >= currentRevision.getAsLong()
+							? new GameSync.Base(current, currentRevision.getAsLong())
+							: gameSync.base(gameId, null, builtOn, null, null, current);
+			merged = gameSync.merge(gameId, permissions, base, update, current, undoInfo);
+		} catch (GameSync.RejectedException e) {
+			GameSync.Rejection rejection = e.getRejection();
+			if (rejection.reason() == GameSync.Reason.PERMISSION) {
+				throw new ResponseStatusException(HttpStatus.FORBIDDEN, rejection.message());
+			}
+			String reason = rejection.reason().wireName();
+			if (!rejection.groups().isEmpty()) {
+				reason += ": " + String.join(", ", rejection.groups());
+			}
+			throw new ResponseStatusException(HttpStatus.CONFLICT, reason);
+		} catch (RuntimeException e) {
+			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "invalid game payload");
+		}
+
+		if (!silent) {
+			JsonObject additional = new JsonObject();
+			if (undoInfo != null) {
+				additional.add("undoinfo", undoInfo);
+			}
+			messageHandler.broadcastGame(gameId, null, "game", merged.game(), additional);
+		}
+
+		return gson.toJson(withPing(merged.game()));
 	}
 
 	private String updateGame(long gameId, Permissions permissions, String payload, boolean silent) {
@@ -249,10 +353,6 @@ public class GameController {
 				throw new ResponseStatusException(HttpStatus.NOT_MODIFIED);
 			}
 
-			game.setRevision(game.getRevision() + 1);
-			game.setServer(false);
-			manager.setGame(gameId, game);
-
 			JsonArray undoInfo = new JsonArray();
 			undoInfo.add("serverSync");
 			undoInfo.add("setInitiative");
@@ -260,6 +360,33 @@ public class GameController {
 			undoInfo.add(initiative);
 			JsonObject additional = new JsonObject();
 			additional.add("undoinfo", undoInfo);
+
+			if (gameSync.isEnabled()) {
+				// the same change on the game as stored, so fields the server doesn't model survive
+				JsonObject gameJson = gameSync.current(gameId);
+				JsonElement characters = gameJson.get("characters");
+				if (characters != null && characters.isJsonArray()) {
+					for (JsonElement character : characters.getAsJsonArray()) {
+						JsonElement number = character.isJsonObject() ? character.getAsJsonObject().get("number")
+								: null;
+						if (number != null && number.isJsonPrimitive() && number.getAsInt() == playerNumber) {
+							character.getAsJsonObject().addProperty("initiative", initiative);
+							character.getAsJsonObject().addProperty("longRest", longRest);
+						}
+					}
+				}
+				gameJson.addProperty("revision", game.getRevision() + 1);
+				gameJson.addProperty("server", false);
+				gameJson.remove("serverPing");
+				manager.setGameJson(gameId, gameJson, undoInfo);
+				messageHandler.broadcastGame(gameId, null, "game", gameJson, additional);
+				return gson.toJson(withPing(gameJson));
+			}
+
+			game.setRevision(game.getRevision() + 1);
+			game.setServer(false);
+			manager.setGame(gameId, game);
+
 			messageHandler.broadcastGame(gameId, null, "game", game, additional);
 
 			game.setServer(false);

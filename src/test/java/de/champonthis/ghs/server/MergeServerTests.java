@@ -2,6 +2,7 @@ package de.champonthis.ghs.server;
 
 import static de.champonthis.ghs.server.TestUtils.connectAndRequestGame;
 import static de.champonthis.ghs.server.TestUtils.restGet;
+import static de.champonthis.ghs.server.TestUtils.restPost;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.IOException;
@@ -16,6 +17,9 @@ import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.socket.TextMessage;
@@ -565,6 +569,90 @@ class MergeServerTests {
 		send(restrictedToday, levelToday);
 		JsonObject error = restrictedToday.waitForType("error", timeout);
 		assertThat(error.get("message").getAsString()).isEqualTo("Permission(s) missing: level");
+	}
+
+	/**
+	 * Fields the server doesn't model survive the merge, play time updates and the initiative endpoint.
+	 */
+	@Test
+	void fieldsTheServerDoesntModelSurvive() throws Exception {
+		TestHandler a = connect("a");
+		JsonObject base = a.waitForType("game", timeout).getAsJsonObject("payload");
+		long revision = base.get("revision").getAsLong();
+		JsonObject withCharacter = base.deepCopy();
+		JsonObject character = TestUtils.buildMinimalCharacter();
+		character.addProperty("futureCharacterField", "kept");
+		withCharacter.getAsJsonArray("characters").add(character);
+
+		send(a, update("game", with(withCharacter, revision + 1, "futureField", "kept"), "a", 1L,
+				"rev " + revision));
+		a.waitForType("game", timeout);
+
+		JsonObject playTime = new JsonObject();
+		playTime.addProperty("type", "game-update");
+		playTime.addProperty("code", code);
+		playTime.add("payload", with(base, revision + 1, "playSeconds", 42));
+		send(a, playTime);
+		Thread.sleep(300);
+
+		HttpHeaders headers = new HttpHeaders();
+		headers.set(HttpHeaders.AUTHORIZATION, code);
+		headers.setContentType(MediaType.APPLICATION_JSON);
+		JsonObject initiative = new JsonObject();
+		initiative.addProperty("playerNumber", 1);
+		initiative.addProperty("initiative", 30);
+		assertThat(restPost(restClient, "/game/initiative", initiative.toString(), headers).getStatusCode())
+				.isEqualTo(HttpStatus.OK);
+
+		JsonObject stored = storedGame();
+		assertThat(stored.get("futureField").getAsString()).isEqualTo("kept");
+		assertThat(stored.get("playSeconds").getAsLong()).isEqualTo(42);
+		assertThat(stored.get("revision").getAsLong()).isEqualTo(revision + 2);
+		JsonObject storedCharacter = stored.getAsJsonArray("characters").get(0).getAsJsonObject();
+		assertThat(storedCharacter.get("futureCharacterField").getAsString()).isEqualTo("kept");
+		assertThat(storedCharacter.get("initiative").getAsInt()).isEqualTo(30);
+	}
+
+	/**
+	 * POST /game merges too. Its base is the revision before the update's, so a change built on an older
+	 * revision merges with what landed since, and one that collides answers 409 Conflict naming the groups.
+	 */
+	@Test
+	void restUpdatesMergeAndConflictsAnswer409() throws Exception {
+		TestHandler a = connect("a");
+		JsonObject base = a.waitForType("game", timeout).getAsJsonObject("payload");
+		long revision = base.get("revision").getAsLong();
+		send(a, update("game", with(base, revision + 1, "level", 4), "a", 1L, "rev " + revision));
+		a.waitForType("game", timeout);
+
+		HttpHeaders headers = new HttpHeaders();
+		headers.set(HttpHeaders.AUTHORIZATION, code);
+		headers.setContentType(MediaType.APPLICATION_JSON);
+		JsonObject body = new JsonObject();
+		body.add("game", with(base, revision + 1, "round", 2));
+		body.add("undoinfo", label("nextRound"));
+		ResponseEntity<String> merged = restPost(restClient, "/game", body.toString(), headers);
+		assertThat(merged.getStatusCode()).isEqualTo(HttpStatus.OK);
+		JsonObject mergedGame = JsonParser.parseString(merged.getBody()).getAsJsonObject();
+		assertThat(mergedGame.get("revision").getAsLong()).isEqualTo(revision + 2);
+		assertThat(mergedGame.get("level").getAsInt()).isEqualTo(4);
+		assertThat(mergedGame.get("round").getAsInt()).isEqualTo(2);
+		JsonObject toA = a.waitForType("game", timeout);
+		assertThat(toA.get("undoinfo")).isEqualTo(label("nextRound"));
+		assertThat(toA.get("ack").getAsLong()).isEqualTo(1);
+
+		body.add("game", with(base, revision + 1, "level", 7));
+		ResponseEntity<String> conflict = restPost(restClient, "/game", body.toString(), headers);
+		assertThat(conflict.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+		assertThat(JsonParser.parseString(conflict.getBody()).getAsJsonObject().get("reason").getAsString())
+				.isEqualTo("collision: value:party/level");
+		assertThat(storedGame().get("level").getAsInt()).isEqualTo(4);
+
+		// builtOn names the base explicitly
+		body.add("game", with(base, revision + 100, "playerCount", 3));
+		body.addProperty("builtOn", "rev " + revision);
+		assertThat(restPost(restClient, "/game", body.toString(), headers).getStatusCode()).isEqualTo(HttpStatus.OK);
+		assertThat(storedGame().get("playerCount").getAsInt()).isEqualTo(3);
 	}
 
 }
