@@ -119,6 +119,7 @@ class MessageAckTests {
 		TestHandler a = connect("a");
 		JsonObject game = a.waitForType("game", timeout);
 		assertThat(game.get("ack").getAsLong()).as("nothing handled yet").isZero();
+		assertThat(game.has("mur")).as("the server doesn't merge with the switch off").isFalse();
 		JsonObject permissions = a.waitForType("permissions", timeout);
 		assertThat(permissions.get("ack").getAsLong()).isZero();
 

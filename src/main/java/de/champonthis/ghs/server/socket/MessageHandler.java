@@ -38,6 +38,9 @@ import de.champonthis.ghs.server.socket.model.WebSocketSessionContainer;
 @Component
 public class MessageHandler extends TextWebSocketHandler {
 
+	// the version of the multi-user resilience protocol the server advertises when it merges
+	public static final int MUR_VERSION = 1;
+
 	// ordered by connection, the first session of a game is its server session
 	private final List<WebSocketSessionContainer> webSocketSessions = new CopyOnWriteArrayList<>();
 
@@ -49,12 +52,15 @@ public class MessageHandler extends TextWebSocketHandler {
 	private final boolean isPublic;
 	private final boolean debug;
 	private final Integer ping;
+	// merge updates as the multi-user resilience design describes, off by default
+	private final boolean merge;
 
 	public MessageHandler(
 			@Value("${build.version}") String buildVersion,
 			@Value("${ghs-server.public:false}") boolean isPublic,
 			@Value("${ghs-server.debug:false}") boolean debug,
 			@Value("${ghs-server.ping:}") Integer ping,
+			@Value("${ghs-server.merge:false}") boolean merge,
 			Manager manager,
 			HandledSeqs handledSeqs,
 			Gson gson) {
@@ -65,6 +71,7 @@ public class MessageHandler extends TextWebSocketHandler {
 		this.isPublic = isPublic;
 		this.debug = debug;
 		this.ping = ping;
+		this.merge = merge;
 	}
 
 	@Override
@@ -334,7 +341,7 @@ public class MessageHandler extends TextWebSocketHandler {
 				manager.saveGameCode(permissionGameCode, gson.toJson(permissionPermissions), gameId);
 				break;
 			case REQUEST_GAME:
-				sendGame(session, game);
+				sendGame(session, game, merge && fields.client() != null);
 
 				JsonObject permissionsResponse = new JsonObject();
 				permissionsResponse.addProperty("type", "permissions");
@@ -400,8 +407,19 @@ public class MessageHandler extends TextWebSocketHandler {
 
 	// the game as it is, to the session only
 	private void sendGame(WebSocketSession session, GameModel game) throws IOException {
+		sendGame(session, game, false);
+	}
+
+	/**
+	 * The game as it is, to the session only. {@code advertise} tells a client that sent its id that the server
+	 * merges: {@code "mur": 1} beside {@code type}, on the reply to {@code request-game}.
+	 */
+	private void sendGame(WebSocketSession session, GameModel game, boolean advertise) throws IOException {
 		JsonObject gameResponse = new JsonObject();
 		gameResponse.addProperty("type", "game");
+		if (advertise) {
+			gameResponse.addProperty("mur", MUR_VERSION);
+		}
 		gameResponse.add("payload", gson.toJsonTree(game));
 		gameResponse.addProperty("serverVersion", buildVersion);
 		send(session, gameResponse);
